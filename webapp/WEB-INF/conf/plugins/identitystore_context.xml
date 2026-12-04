@@ -74,6 +74,19 @@
     <bean id="notificationStore.notificationStoreService" class="fr.paris.lutece.plugins.notificationstore.v1.web.service.NotificationStoreService">
 	    <constructor-arg ref="notificationStore.transport"/>
     </bean>
+
+    <!-- Device Registration config (purge of the devices of the deleted identities) -->
+    <bean id="identitystore.httpAccessTransport.deviceRegistration" class="fr.paris.lutece.plugins.deviceregistration.v1.web.rs.service.HttpAccessTransport" >
+        <property name="apiEndPointUrl">
+            <value>${identitystore.deviceregistration.endpoint}</value>
+        </property>
+    </bean>
+    <bean id="identitystore.deviceRegistration.transport" class="fr.paris.lutece.plugins.deviceregistration.v1.web.rs.service.DeviceRegistrationTransportRest">
+        <constructor-arg ref="identitystore.httpAccessTransport.deviceRegistration"/>
+    </bean>
+    <bean id="identitystore.deviceRegistrationService" class="fr.paris.lutece.plugins.deviceregistration.v1.web.service.DeviceRegistrationService">
+        <constructor-arg ref="identitystore.deviceRegistration.transport"/>
+    </bean>
 	
     <!-- Listeners -->
     <bean id="identitystore.listener.logging" class="fr.paris.lutece.plugins.identitystore.service.listeners.LoggingListener" />
