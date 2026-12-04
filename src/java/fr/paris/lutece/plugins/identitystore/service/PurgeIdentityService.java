@@ -50,6 +50,8 @@ import java.util.Map;
 
 import org.apache.commons.lang3.StringUtils;
 
+import fr.paris.lutece.plugins.deviceregistration.v1.web.exception.DeviceRegistrationException;
+import fr.paris.lutece.plugins.deviceregistration.v1.web.service.DeviceRegistrationService;
 import fr.paris.lutece.plugins.grubusiness.business.demand.DemandType;
 import fr.paris.lutece.plugins.grubusiness.business.web.rs.DemandDisplay;
 import fr.paris.lutece.plugins.grubusiness.business.web.rs.DemandResult;
@@ -81,8 +83,12 @@ public final class PurgeIdentityService
 
     public static final String DSKEY_IS_DRY_RUN = "identitystore.site_property.purgeIdentityDaemon.isDryRun";
     public static final String DSKEY_BATCH_LIMIT = "identitystore.site_property.purgeIdentityDaemon.batchLimit";
+    private static final String PROPERTY_DEVICEREGISTRATION_ENDPOINT = "identitystore.deviceregistration.endpoint";
+    private static final String IDENTITY_TYPE_MAIN = "main";
+    private static final String IDENTITY_TYPE_MERGED = "merged";
 
     private final NotificationStoreService _notificationStoreService = SpringContextService.getBean( "notificationStore.notificationStoreService" );
+    private final DeviceRegistrationService _deviceRegistrationService = SpringContextService.getBean( "identitystore.deviceRegistrationService" );
     private final IdentityStoreNotifyListenerService _identityStoreNotifyListenerService = IdentityStoreNotifyListenerService.instance( );
 
     private final int nMaxCguRetentionPeridodInMonths = AppPropertiesService.getPropertyInt( "daemon.purgeIdentityDaemon.maxCguRetentionPeridodInMonths", 120 ); 
@@ -123,6 +129,16 @@ public final class PurgeIdentityService
 	
 	String strBatchLimit = DatastoreService.getDataValue( DSKEY_BATCH_LIMIT, String.valueOf( batchLimit_default ) );
 	Integer batchLimit = Integer.parseInt( strBatchLimit );
+
+	// the devices are purged only if the device registration end point is configured (checked once, not for each identity)
+	final boolean isPurgeDevices = StringUtils.isNotBlank( AppPropertiesService.getProperty( PROPERTY_DEVICEREGISTRATION_ENDPOINT ) );
+	if ( !isPurgeDevices )
+	{
+	    AppLogService.error( "PurgeIdentityDaemon - " + PROPERTY_DEVICEREGISTRATION_ENDPOINT
+		    + " is not configured : the devices of the deleted identities are not purged" );
+	    msg.append( PROPERTY_DEVICEREGISTRATION_ENDPOINT ).append( " is not configured : the devices of the deleted identities are not purged" )
+		    .append( "\n" );
+	}
 	
 	// search identities with a passed peremption date, not merged to a primary identity, and not associated to a MonParis account
 	final List<Identity> expiredIdentities = IdentityHome.findExpiredNotMergedAndNotConnectedIdentities( 
@@ -212,11 +228,23 @@ public final class PurgeIdentityService
 		    {
 			 msg.append( " ( demand Expiration Date MAX = " ).append( demandExpirationDateMAX )
 			 	.append( ") < MAX Cgu Retention Date = ").append( olderCguRetentionDate  )
-			 	.append( " )" );
+			 	.append( " )" ).append( "\n" );
+		    }
+		    if ( isPurgeDevices )
+		    {
+			msg.append( "(Dry run) should delete the devices of identity [" ).append( expiredIdentity.getCustomerId( ) ).append( "] and of its " )
+				.append( mergedIdentities.size( ) ).append( " merged identities" ).append( "\n" );
 		    }
 		}
 		else 
 		{
+		    // delete first the devices (push notification tokens) of the identity and of its merged identities : a failure is only logged,
+		    // the identity is deleted anyway (its deletion is mandatory, and no push can be sent to a deleted identity)
+		    if ( isPurgeDevices )
+		    {
+			purgeDevices( expiredIdentity, mergedIdentities, msg );
+		    }
+
 		    // if the updated peremption date still passed, delete the identity (and children as merged identities,
 		    // suspicious, attributes and attributes history, etc ...) EXCEPT the identity history
 		    IdentityService.instance( ).delete( expiredIdentity.getCustomerId( ) );
@@ -253,6 +281,60 @@ public final class PurgeIdentityService
 
 	// return message for daemons
 	return msg.toString( );
+    }
+
+    /**
+     * Deletes the devices (push notification tokens) of an identity and of its merged identities, before the identity is deleted. A failure is
+     * reported in the daemon log and does not stop the purge.
+     *
+     * @param identity
+     *            the identity to delete
+     * @param mergedIdentities
+     *            its merged identities
+     * @param msg
+     *            the daemon log
+     */
+    private void purgeDevices( final Identity identity, final List<Identity> mergedIdentities, final StringBuilder msg )
+    {
+        purgeIdentityDevices( identity, IDENTITY_TYPE_MAIN, msg );
+        for ( final Identity mergedIdentity : mergedIdentities )
+        {
+            purgeIdentityDevices( mergedIdentity, IDENTITY_TYPE_MERGED, msg );
+        }
+    }
+
+    /**
+     * Deletes the devices (push notification tokens) of one identity, registered with its customer id or its connection id, whatever the
+     * application which registered them. A failure is reported in the daemon log.
+     *
+     * @param identity
+     *            the identity
+     * @param strIdentityType
+     *            main or merged, for the log
+     * @param msg
+     *            the daemon log
+     */
+    private void purgeIdentityDevices( final Identity identity, final String strIdentityType, final StringBuilder msg )
+    {
+        final String strError = "Error while deleting the devices for " + strIdentityType + " identity [" + identity.getCustomerId( ) + "] :: ";
+        try
+        {
+            final boolean bDeleted = _deviceRegistrationService.purgeCustomerRegistrations( identity.getCustomerId( ), identity.getConnectionId( ) );
+            msg.append( bDeleted ? "Devices deleted for " : "No device found for " ).append( strIdentityType ).append( " identity [" )
+                    .append( identity.getCustomerId( ) ).append( "]" ).append( "\n" );
+        }
+        catch( final DeviceRegistrationException e )
+        {
+            // the message describes the error (HTTP status, or unreachable API whose cause is already logged by HttpAccess)
+            AppLogService.error( "PurgeIdentityDaemon - " + strError + e.getMessage( ) );
+            msg.append( strError ).append( e.getMessage( ) ).append( "\n" );
+        }
+        catch( final RuntimeException e )
+        {
+            // unexpected error : logged with its stack trace
+            AppLogService.error( "PurgeIdentityDaemon - " + strError + e.getMessage( ), e );
+            msg.append( strError ).append( e.getMessage( ) ).append( "\n" );
+        }
     }
 
     /**
