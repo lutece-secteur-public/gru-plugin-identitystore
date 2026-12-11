@@ -47,6 +47,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -54,6 +55,8 @@ import fr.paris.lutece.plugins.grubusiness.business.demand.DemandType;
 import fr.paris.lutece.plugins.grubusiness.business.web.rs.DemandDisplay;
 import fr.paris.lutece.plugins.grubusiness.business.web.rs.DemandResult;
 import fr.paris.lutece.plugins.grubusiness.business.web.rs.EnumGenericStatus;
+import fr.paris.lutece.plugins.identitystore.business.application.ClientApplication;
+import fr.paris.lutece.plugins.identitystore.business.application.ClientApplicationHome;
 import fr.paris.lutece.plugins.identitystore.business.contract.ServiceContract;
 import fr.paris.lutece.plugins.identitystore.business.identity.Identity;
 import fr.paris.lutece.plugins.identitystore.business.identity.IdentityHome;
@@ -81,6 +84,10 @@ public final class PurgeIdentityService
 
     public static final String DSKEY_IS_DRY_RUN = "identitystore.site_property.purgeIdentityDaemon.isDryRun";
     public static final String DSKEY_BATCH_LIMIT = "identitystore.site_property.purgeIdentityDaemon.batchLimit";
+
+    /** a demand_type_id can start with a client code (ex: A12-BC-DE-34), possibly followed by anything else */
+    private static final Pattern PATTERN_CLIENT_CODE_DEMAND_TYPE_ID = Pattern.compile( "^[A-Za-z]\\d{2}-[A-Za-z]{2}-[A-Za-z]{2}-\\d{2}.*$" );
+    private static final int CLIENT_CODE_LENGTH = 12;
 
     private final NotificationStoreService _notificationStoreService = SpringContextService.getBean( "notificationStore.notificationStoreService" );
     private final IdentityStoreNotifyListenerService _identityStoreNotifyListenerService = IdentityStoreNotifyListenerService.instance( );
@@ -256,7 +263,59 @@ public final class PurgeIdentityService
     }
 
     /**
+     * Tells whether the demand_type_id is a (legacy) numeric demand type id
+     *
+     * @param strTypeId
+     *            the demand_type_id
+     * @return true if the demand_type_id is an integer
+     */
+    public static boolean isNumericDemandTypeId( final String strTypeId )
+    {
+        return StringUtils.isNumeric( StringUtils.strip( strTypeId ) );
+    }
+
+    /**
+     * Extract the client code from the demand_type_id, when it starts with a client code (12 first characters, ex: A12-BC-DE-34)
+     *
+     * @param strTypeId
+     *            the demand_type_id
+     * @return the client code, or null if the demand_type_id does not start with a client code
+     */
+    public static String getClientCodeFromDemandTypeId( final String strTypeId )
+    {
+        final String strStrippedTypeId = StringUtils.strip( strTypeId );
+        if ( StringUtils.isBlank( strStrippedTypeId ) || !PATTERN_CLIENT_CODE_DEMAND_TYPE_ID.matcher( strStrippedTypeId ).matches( ) )
+        {
+            return null;
+        }
+
+        return strStrippedTypeId.substring( 0, CLIENT_CODE_LENGTH );
+    }
+
+    /**
+     * Get the client application matching the demand_type_id, when it starts with a client code
+     *
+     * @param strTypeId
+     *            the demand_type_id
+     * @return the client application, or null if the demand_type_id does not start with a client code or if no client application matches
+     */
+    public static ClientApplication getClientApplicationFromDemandTypeId( final String strTypeId )
+    {
+        final String strClientCode = getClientCodeFromDemandTypeId( strTypeId );
+        if ( strClientCode == null )
+        {
+            return null;
+        }
+
+        return ClientApplicationHome.findByCode( strClientCode );
+    }
+
+    /**
      * get app code
+     *
+     * The demand_type_id can be either a numeric demand type id (the app code is then provided by the demand type),
+     * or a string starting with a client code (the app code is then provided by the client application).
+     * Otherwise, the demand_type_id is not usable and null is returned.
      *
      * @param strTypeId
      *            the type id
@@ -264,14 +323,19 @@ public final class PurgeIdentityService
      */
     public static String getAppCodeFromDemandTypeId( final String strTypeId, NotificationStoreService notificationStoreService )
     {
-	DemandType demandType = notificationStoreService.getDemandType( strTypeId );
+        if ( StringUtils.isBlank( strTypeId ) )
+        {
+            return null;
+        }
 
-	if ( demandType != null )
-	{
-	    return demandType.getAppCode( );
-	}
+        if ( isNumericDemandTypeId( strTypeId ) )
+        {
+            final DemandType demandType = notificationStoreService.getDemandType( StringUtils.strip( strTypeId ) );
+            return demandType != null ? demandType.getAppCode( ) : null;
+        }
 
-	return null;
+        final ClientApplication clientApplication = getClientApplicationFromDemandTypeId( strTypeId );
+        return clientApplication != null ? clientApplication.getApplicationCode( ) : null;
     }
 
     /**
@@ -294,7 +358,24 @@ public final class PurgeIdentityService
 	    return null;
 	}
 
-	final String appCode = getAppCodeFromDemandTypeId( demand.getDemand( ).getTypeId( ), notificationStoreService );
+	final String strTypeId = demand.getDemand( ).getTypeId( );
+	final boolean isNumericTypeId = isNumericDemandTypeId( strTypeId );
+	final String strClientCode = isNumericTypeId ? null : getClientCodeFromDemandTypeId( strTypeId );
+
+	// unusable demand_type_id : neither a numeric demand type id, nor starting with a client code
+	if ( !isNumericTypeId && strClientCode == null )
+	{
+	    msg.append( "Unusable demand_type_id (neither numeric nor starting with a client code) : " )
+	    .append( StringUtils.defaultString( strTypeId ) )
+	    .append( "\n" );
+	    AppLogService.info( "CheckExpirationDate / Unusable demand_type_id (neither numeric nor starting with a client code) : "
+		    + StringUtils.defaultString( strTypeId ) );
+
+	    indicators.put( KEY_INFOS_ARE_MISSING, true );
+	    return null;
+	}
+
+	final String appCode = getAppCodeFromDemandTypeId( strTypeId, notificationStoreService );
 
 	// unknown app_code
 	if ( appCode == null )
@@ -316,7 +397,17 @@ public final class PurgeIdentityService
 	    return null;
 	}
 
-	final List<String> clientCodeList = ServiceContractService.instance( ).getClientCodesFromAppCode( appCode.toUpperCase( ) );
+	final List<String> clientCodeList;
+	if ( isNumericTypeId )
+	{
+	    // demand type id : consider all the client codes of the app code
+	    clientCodeList = ServiceContractService.instance( ).getClientCodesFromAppCode( appCode.toUpperCase( ) );
+	}
+	else
+	{
+	    // demand_type_id starting with a client code : consider only the service contracts of this client code
+	    clientCodeList = Collections.singletonList( strClientCode );
+	}
 
 	int nbMonthsCGUsMAX = 0;
 	for ( final String clientCode : clientCodeList )
