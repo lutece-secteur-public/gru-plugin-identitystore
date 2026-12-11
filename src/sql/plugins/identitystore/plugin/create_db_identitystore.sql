@@ -125,6 +125,8 @@ ALTER TABLE identitystore_identity_attribute
 ALTER TABLE identitystore_identity_attribute
     ADD CONSTRAINT fk_identity_attribute_id_attribute FOREIGN KEY (id_attribute) REFERENCES identitystore_ref_attribute (id_attribute);
 CREATE INDEX ix_attribute_value ON identitystore_identity_attribute (attribute_value ASC);
+-- Normalized value search (family_name, first_name) : the expression must match exactly the one used by the DAOs
+CREATE INDEX ix_attribute_normalized_value ON identitystore_identity_attribute (id_attribute, TRANSLATE(REPLACE(REPLACE(LOWER(attribute_value), 'œ', 'oe'), 'æ', 'ae'), 'àâäéèêëîïôöùûüÿçñ', 'aaaeeeeiioouuuycn'));
 
 --
 -- Structure for table identitystore_identity_attribute_certificate
