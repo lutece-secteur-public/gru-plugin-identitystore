@@ -20,7 +20,7 @@ select * from COUNT_UNCAPPED_ATTRIBUTE(7);
 -- update
 call FORMAT_TRIM_ATTRIBUTES(7);
 call FORMAT_UPPERCASE_ATTRIBUTES(7);
-\i fixCountryNames.sql ;
+call FIX_COUNTRY_NAMES( );
 
 -- 3/ ajout codes pays manquants
 -- test 
@@ -30,7 +30,7 @@ select * from GET_MISSING_COUNTRY_CODES();
 -- update
 call UPDATE_COUNTRY_CODE_BY_LIBELLE();
 
-select * from COUNT_TOTAL_MISSING_COUNTRY_CODES();
+select * from COUNT_TOTAL_MISSING_COUNTRY_CODES(family_name_certifiers => NULL);
 
 -- ajout cas particulier France (inclu ci-dessus finalement)
 
@@ -38,6 +38,7 @@ select * from COUNT_TOTAL_MISSING_COUNTRY_CODES();
 -- 4/ ajout codes commune manquants
 -- test
 select * from COUNT_TOTAL_MISSING_CITY_CODES();
+select * from COUNT_TOTAL_MISSING_CITY_CODES_BY_CERTIFICATION(family_name_certifiers => NULL);
 select * from GET_MISSING_CITY_CODES();
 select * from COUNT_UNTRIMMED_ATTRIBUTES(6);
 

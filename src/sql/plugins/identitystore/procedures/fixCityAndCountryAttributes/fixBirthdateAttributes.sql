@@ -46,6 +46,54 @@
 -- Construit une date à partir de jour / mois / année, NULL si elle n'existe pas
 -- (sans bloc EXCEPTION, pour rester rapide sur un grand volume)
 ----------------------------------------------------------
+----------------------------------------------------------
+-- Filtre par certification du nom de famille (family_name), commun à tous les scripts :
+--   attribute_id_family_name : id de l'attribut family_name (3 par défaut)
+--   family_name_certifiers   : certifier_code acceptés pour le nom de famille de l'identité
+--                              (défaut ARRAY['DEC']) ; 'unknown' = nom non certifié ou absent ;
+--                              NULL = pas de filtre (toutes les identités).
+--   ex : CALL UPDATE_CITY_CODE_BY_LIBELLE(family_name_certifiers => ARRAY['DEC', 'unknown']);
+--
+-- Les signatures ayant changé, les anciennes versions des routines de ce fichier sont supprimées
+-- d'abord (sinon CREATE OR REPLACE créerait une surcharge et les appels sans argument
+-- deviendraient ambigus).
+----------------------------------------------------------
+DO
+$$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN SELECT p.oid::REGPROCEDURE AS signature, p.prokind
+             FROM pg_proc p
+             WHERE p.pronamespace = CURRENT_SCHEMA()::REGNAMESPACE
+               AND p.proname IN ('count_malformed_birthdates', 'get_malformed_birthdates', 'update_malformed_birthdates')
+        LOOP
+            EXECUTE FORMAT('DROP %s %s', CASE r.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, r.signature);
+        END LOOP;
+END
+$$;
+
+----------------------------------------------------------
+-- Code du certificateur d'un attribut d'une identité, 'unknown' si l'attribut
+-- est absent ou non certifié.
+----------------------------------------------------------
+CREATE
+    OR REPLACE FUNCTION ATTRIBUTE_CERTIFIER(p_id_identity INTEGER, p_id_attribute INTEGER)
+    RETURNS VARCHAR
+AS
+$$
+SELECT COALESCE((SELECT cert.certifier_code
+                 FROM identitystore_identity_attribute attr
+                          JOIN identitystore_identity_attribute_certificate cert
+                               ON cert.id_attribute_certificate = attr.id_certification
+                 WHERE attr.id_identity = p_id_identity
+                   AND attr.id_attribute = p_id_attribute
+                   AND attr.id_certification <> 0), 'unknown')::VARCHAR
+$$
+    LANGUAGE sql
+    STABLE
+    PARALLEL SAFE;
+
 CREATE
     OR REPLACE FUNCTION BIRTHDATE_TRY_MAKE(d INTEGER, m INTEGER, y INTEGER)
     RETURNS DATE
@@ -205,7 +253,9 @@ $$
 DROP FUNCTION IF EXISTS GET_MALFORMED_BIRTHDATES(INTEGER, INTEGER);
 CREATE
     OR REPLACE FUNCTION GET_MALFORMED_BIRTHDATES(attribute_id_birthdate INTEGER DEFAULT 5,
-                                                 min_year INTEGER DEFAULT 1900)
+                                                 min_year INTEGER DEFAULT 1900,
+                                                 attribute_id_family_name INTEGER DEFAULT 3,
+                                                 family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 id_identity     INTEGER,
@@ -232,6 +282,8 @@ BEGIN
         WHERE attr.id_attribute = attribute_id_birthdate
           AND COALESCE(idt.is_deleted, 0) = 0
           AND COALESCE(idt.is_merged, 0) = 0
+          -- filtre sur la certification du nom de famille
+          AND (family_name_certifiers IS NULL OR ATTRIBUTE_CERTIFIER(idt.id_identity, attribute_id_family_name) = ANY (family_name_certifiers))
           AND chk.issue IS NOT NULL;
 END
 $$
@@ -246,7 +298,9 @@ DROP FUNCTION IF EXISTS COUNT_MALFORMED_BIRTHDATES(INTEGER, INTEGER, INTEGER);
 CREATE
     OR REPLACE FUNCTION COUNT_MALFORMED_BIRTHDATES(attribute_id_birthdate INTEGER DEFAULT 5,
                                                    sample_size INTEGER DEFAULT 5,
-                                                   min_year INTEGER DEFAULT 1900)
+                                                   min_year INTEGER DEFAULT 1900,
+                                                   attribute_id_family_name INTEGER DEFAULT 3,
+                                                   family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 issue               VARCHAR,
@@ -267,7 +321,9 @@ BEGIN
                ARRAY_TO_STRING((ARRAY_AGG(DISTINCT COALESCE(m.attribute_value, 'NULL') || ' -> '
                                                        || COALESCE(m.fixed_value, '?')))[1:sample_size], ' | '),
                ARRAY_TO_STRING((ARRAY_AGG(m.customer_id ORDER BY m.id_identity))[1:sample_size], ',')
-        FROM GET_MALFORMED_BIRTHDATES(attribute_id_birthdate, min_year) m
+        FROM GET_MALFORMED_BIRTHDATES(attribute_id_birthdate, min_year,
+                                      attribute_id_family_name => attribute_id_family_name,
+                                      family_name_certifiers => family_name_certifiers) m
         GROUP BY GROUPING SETS ((m.issue), ())
         ORDER BY GROUPING(m.issue), COUNT(*) DESC;
 END
@@ -300,7 +356,9 @@ CREATE
                                                      history_client_code VARCHAR DEFAULT 'direct_in_DB',
                                                      touch_identity BOOLEAN DEFAULT FALSE,
                                                      min_year INTEGER DEFAULT 1900,
-                                                     issues VARCHAR[] DEFAULT NULL)
+                                                     issues VARCHAR[] DEFAULT NULL,
+                                                     attribute_id_family_name INTEGER DEFAULT 3,
+                                                     family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
 AS
 $$
 DECLARE
@@ -332,7 +390,9 @@ BEGIN
     DROP TABLE IF EXISTS tmp_fix_birthdates;
     CREATE TEMP TABLE tmp_fix_birthdates AS
     SELECT m.id_identity, m.attribute_value AS current_value, m.fixed_value, m.issue
-    FROM GET_MALFORMED_BIRTHDATES(attribute_id_birthdate, min_year) m
+    FROM GET_MALFORMED_BIRTHDATES(attribute_id_birthdate, min_year,
+                                  attribute_id_family_name => attribute_id_family_name,
+                                  family_name_certifiers => family_name_certifiers) m
     WHERE m.fixed_value IS NOT NULL
       AND (issues IS NULL OR m.issue = ANY (issues));
     ALTER TABLE tmp_fix_birthdates ADD PRIMARY KEY (id_identity);

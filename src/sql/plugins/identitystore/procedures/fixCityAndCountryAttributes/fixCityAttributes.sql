@@ -11,6 +11,7 @@
 --
 --   -- A. Code commune manquant
 --   SELECT * FROM COUNT_TOTAL_MISSING_CITY_CODES(<id birthplace_code>, <id birthplace>, <id birthcountry_code>, <id birthdate>, 20);
+--   SELECT * FROM COUNT_TOTAL_MISSING_CITY_CODES_BY_CERTIFICATION();   -- détail par certification du nom de famille
 --   SELECT * FROM COUNT_MISSING_CITY_CODES(<id birthplace_code>, <id birthplace>, <id birthcountry_code>, <id birthdate>, 5);
 --   CALL UPDATE_CITY_CODE_BY_LIBELLE(<id birthplace_code>, <id birthplace>, <id birthcountry_code>, <id birthdate>, 1000);
 --
@@ -39,6 +40,54 @@
 ----------------------------------------------------------
 
 -- Anciennes signatures du plugin identitystore (le type de retour et les paramètres ont changé)
+----------------------------------------------------------
+-- Filtre par certification du nom de famille (family_name), commun à tous les scripts :
+--   attribute_id_family_name : id de l'attribut family_name (3 par défaut)
+--   family_name_certifiers   : certifier_code acceptés pour le nom de famille de l'identité
+--                              (défaut ARRAY['DEC']) ; 'unknown' = nom non certifié ou absent ;
+--                              NULL = pas de filtre (toutes les identités).
+--   ex : CALL UPDATE_CITY_CODE_BY_LIBELLE(family_name_certifiers => ARRAY['DEC', 'unknown']);
+--
+-- Les signatures ayant changé, les anciennes versions des routines de ce fichier sont supprimées
+-- d'abord (sinon CREATE OR REPLACE créerait une surcharge et les appels sans argument
+-- deviendraient ambigus).
+----------------------------------------------------------
+DO
+$$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN SELECT p.oid::REGPROCEDURE AS signature, p.prokind
+             FROM pg_proc p
+             WHERE p.pronamespace = CURRENT_SCHEMA()::REGNAMESPACE
+               AND p.proname IN ('count_missing_city_codes', 'count_total_missing_city_codes', 'count_total_missing_city_codes_by_certification', 'count_total_wrong_city_labels', 'count_wrong_city_labels', 'get_missing_city_codes', 'get_wrong_city_labels', 'update_city_code_by_libelle', 'update_city_label_by_code')
+        LOOP
+            EXECUTE FORMAT('DROP %s %s', CASE r.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, r.signature);
+        END LOOP;
+END
+$$;
+
+----------------------------------------------------------
+-- Code du certificateur d'un attribut d'une identité, 'unknown' si l'attribut
+-- est absent ou non certifié.
+----------------------------------------------------------
+CREATE
+    OR REPLACE FUNCTION ATTRIBUTE_CERTIFIER(p_id_identity INTEGER, p_id_attribute INTEGER)
+    RETURNS VARCHAR
+AS
+$$
+SELECT COALESCE((SELECT cert.certifier_code
+                 FROM identitystore_identity_attribute attr
+                          JOIN identitystore_identity_attribute_certificate cert
+                               ON cert.id_attribute_certificate = attr.id_certification
+                 WHERE attr.id_identity = p_id_identity
+                   AND attr.id_attribute = p_id_attribute
+                   AND attr.id_certification <> 0), 'unknown')::VARCHAR
+$$
+    LANGUAGE sql
+    STABLE
+    PARALLEL SAFE;
+
 DROP FUNCTION IF EXISTS COUNT_MISSING_CITY_CODES(INTEGER, INTEGER, INTEGER, VARCHAR);
 DROP PROCEDURE IF EXISTS UPDATE_CITY_CODE_BY_LIBELLE(INTEGER, INTEGER, INTEGER, VARCHAR, INTEGER);
 
@@ -51,18 +100,25 @@ CREATE
     RETURNS DATE
 AS
 $$
-BEGIN
-    IF date_value IS NULL OR date_value !~ '^\d{2}/\d{2}/\d{4}$' THEN
-        RETURN NULL;
-    END IF;
-    RETURN TO_DATE(date_value, date_format);
-EXCEPTION
-    WHEN OTHERS THEN
-        RETURN NULL;
-END
+-- Fonction SQL sans bloc d'exception (un bloc EXCEPTION plpgsql ouvre une sous-transaction
+-- à chaque appel : environ 3 fois plus lent sur un gros volume).
+-- Seul le format JJ/MM/AAAA est accepté (date_format est conservé pour compatibilité).
+-- Contrairement à TO_DATE, refuse aussi le jour 00, le mois 00 et l'année 0000.
+-- Les CASE imbriqués garantissent l'ordre des tests (MAKE_DATE n'est appelé que sur un mois valide).
+SELECT CASE
+           WHEN date_value IS NULL OR date_value !~ '^[0-9]{2}/[0-9]{2}/[0-9]{4}$'
+               OR SUBSTR(date_value, 7, 4)::INTEGER < 1
+               OR SUBSTR(date_value, 4, 2)::INTEGER NOT BETWEEN 1 AND 12 THEN NULL
+           WHEN SUBSTR(date_value, 1, 2)::INTEGER BETWEEN 1 AND
+                EXTRACT(DAY FROM MAKE_DATE(SUBSTR(date_value, 7, 4)::INTEGER, SUBSTR(date_value, 4, 2)::INTEGER, 1)
+                    + INTERVAL '1 month' - INTERVAL '1 day')
+               THEN MAKE_DATE(SUBSTR(date_value, 7, 4)::INTEGER, SUBSTR(date_value, 4, 2)::INTEGER,
+                              SUBSTR(date_value, 1, 2)::INTEGER)
+           END
 $$
-    LANGUAGE plpgsql
-    IMMUTABLE;
+    LANGUAGE sql
+    IMMUTABLE
+    PARALLEL SAFE;
 
 ----------------------------------------------------------
 -- Normalisation d'un libellé de commune pour la comparaison :
@@ -117,7 +173,9 @@ CREATE
                                                attribute_id_birthplace INTEGER default 6,
                                                attribute_id_birthcountry_code INTEGER default 57,
                                                attribute_id_birthdate INTEGER default 5,
-                                               france_country_code VARCHAR DEFAULT '99100')
+                                               france_country_code VARCHAR DEFAULT '99100',
+                                               attribute_id_family_name INTEGER DEFAULT 3,
+                                               family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 id_identity       INTEGER,
@@ -132,7 +190,9 @@ AS
 $$
 BEGIN
     RETURN QUERY
-        WITH candidates AS (SELECT attrcity.id_identity,
+        -- MATERIALIZED : libellé normalisé et date de naissance calculés une seule fois par identité
+        -- (sinon ils sont recalculés dans la condition de jointure et dans le tri de l'agrégation)
+        WITH candidates AS MATERIALIZED (SELECT attrcity.id_identity,
                                    idt.customer_id,
                                    attrcity.attribute_value                     AS birthplace,
                                    NORMALIZE_CITY_LABEL(attrcity.attribute_value) AS birthplace_key,
@@ -157,6 +217,8 @@ BEGIN
                               -- (écrit sans COALESCE pour que le planificateur estime bien le volume)
                               AND (idt.is_deleted = 0 OR idt.is_deleted IS NULL)
                               AND (idt.is_merged = 0 OR idt.is_merged IS NULL)
+                              -- filtre sur la certification du nom de famille
+                              AND (family_name_certifiers IS NULL OR ATTRIBUTE_CERTIFIER(idt.id_identity, attribute_id_family_name) = ANY (family_name_certifiers))
                               AND (attrcitycode.attribute_value IS NULL OR attrcitycode.attribute_value = '')),
              -- Une ligne par forme de libellé de chaque commune non dépréciée
              city_keys AS (SELECT DISTINCT g.code, g.date_validity_start, g.date_validity_end, k.city_key
@@ -168,35 +230,34 @@ BEGIN
                              AND g.code_country = france_country_code
                              AND k.city_key IS NOT NULL),
              -- Jointure par égalité sur le libellé normalisé (jointure hash), filtre de date,
-             -- puis agrégation par identité
+             -- puis agrégation par identité sur les seules correspondances trouvées.
+             -- MIN / MAX au lieu de COUNT(DISTINCT) : plusieurs codes <=> MIN <> MAX,
+             -- ce qui permet une agrégation hash sur id_identity seul (pas de tri).
              matches AS (SELECT c.id_identity,
-                                c.customer_id,
-                                c.birthplace,
-                                c.birthdate,
-                                c.code_row_exists,
-                                COUNT(DISTINCT ck.code) AS nb_codes,
-                                MIN(ck.code)            AS code
+                                MIN(ck.code) AS code_min,
+                                MAX(ck.code) AS code_max
                          FROM candidates c
-                                  LEFT JOIN city_keys ck
-                                            ON ck.city_key = c.birthplace_key
-                                                -- obligatoire : GREATEST ignore les NULL
-                                                AND c.birthdate IS NOT NULL
-                                                AND ck.date_validity_start <= GREATEST(c.birthdate, DATE '1943-01-01')
-                                                AND ck.date_validity_end > GREATEST(c.birthdate, DATE '1943-01-01')
-                         GROUP BY c.id_identity, c.customer_id, c.birthplace, c.birthdate, c.code_row_exists)
-        SELECT m.id_identity,
-               m.customer_id::VARCHAR,
-               m.birthplace::VARCHAR,
-               m.birthdate,
-               (CASE WHEN m.nb_codes = 1 THEN m.code END)::VARCHAR,
+                                  JOIN city_keys ck
+                                       ON ck.city_key = c.birthplace_key
+                                           AND ck.date_validity_start <= GREATEST(c.birthdate, DATE '1943-01-01')
+                                           AND ck.date_validity_end > GREATEST(c.birthdate, DATE '1943-01-01')
+                         -- obligatoire : GREATEST ignore les NULL
+                         WHERE c.birthdate IS NOT NULL
+                         GROUP BY c.id_identity)
+        SELECT c.id_identity,
+               c.customer_id::VARCHAR,
+               c.birthplace::VARCHAR,
+               c.birthdate,
+               (CASE WHEN c.birthdate IS NOT NULL AND m.code_min = m.code_max THEN m.code_min END)::VARCHAR,
                (CASE
-                    WHEN m.birthdate IS NULL THEN 'NO_BIRTHDATE'
-                    WHEN m.nb_codes = 0 THEN 'UNKNOWN_LABEL'
-                    WHEN m.nb_codes > 1 THEN 'AMBIGUOUS'
+                    WHEN c.birthdate IS NULL THEN 'NO_BIRTHDATE'
+                    WHEN m.id_identity IS NULL THEN 'UNKNOWN_LABEL'
+                    WHEN m.code_min <> m.code_max THEN 'AMBIGUOUS'
                     ELSE 'RESOLVABLE'
                    END)::VARCHAR,
-               m.code_row_exists
-        FROM matches m;
+               c.code_row_exists
+        FROM candidates c
+                 LEFT JOIN matches m ON m.id_identity = c.id_identity;
 END
 $$
     LANGUAGE plpgsql;
@@ -212,7 +273,9 @@ CREATE
                                                        attribute_id_birthcountry_code INTEGER default 57,
                                                        attribute_id_birthdate INTEGER default 5,
                                                        sample_size INTEGER DEFAULT 20,
-                                                       france_country_code VARCHAR DEFAULT '99100')
+                                                       france_country_code VARCHAR DEFAULT '99100',
+                                                       attribute_id_family_name INTEGER DEFAULT 3,
+                                                       family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 total_identities  BIGINT,
@@ -233,7 +296,9 @@ BEGIN
                                                      attribute_id_birthplace,
                                                      attribute_id_birthcountry_code,
                                                      attribute_id_birthdate,
-                                                     france_country_code))
+                                                     france_country_code,
+                                                     attribute_id_family_name => attribute_id_family_name,
+                                                     family_name_certifiers => family_name_certifiers))
         SELECT COUNT(*),
                COUNT(*) FILTER (WHERE m.resolution_status = 'RESOLVABLE'),
                COUNT(*) FILTER (WHERE m.resolution_status = 'RESOLVABLE' AND m.code_row_exists),
@@ -252,6 +317,69 @@ $$
     LANGUAGE plpgsql;
 
 ----------------------------------------------------------
+-- A bis. Même synthèse, détaillée par type de certification du nom de famille
+-- (certifier_code de la certification de l'attribut family_name) :
+-- une ligne par certificateur, 'unknown' pour un nom sans certification
+-- (ou absent), et une ligne 'TOTAL' en fin de résultat.
+-- Ici family_name_certifiers vaut NULL par défaut (toutes les certifications),
+-- pour que le détail soit complet ; il peut être restreint comme ailleurs.
+--   SELECT * FROM COUNT_TOTAL_MISSING_CITY_CODES_BY_CERTIFICATION();
+----------------------------------------------------------
+DROP FUNCTION IF EXISTS COUNT_TOTAL_MISSING_CITY_CODES_BY_CERTIFICATION(INTEGER, INTEGER, INTEGER, INTEGER, INTEGER, VARCHAR);
+CREATE
+    OR REPLACE FUNCTION COUNT_TOTAL_MISSING_CITY_CODES_BY_CERTIFICATION(attribute_id_birthplace_code INTEGER default 56,
+                                                                        attribute_id_birthplace INTEGER default 6,
+                                                                        attribute_id_birthcountry_code INTEGER default 57,
+                                                                        attribute_id_birthdate INTEGER default 5,
+                                                                        sample_size INTEGER DEFAULT 20,
+                                                                        france_country_code VARCHAR DEFAULT '99100',
+                                                                        attribute_id_family_name INTEGER DEFAULT 3,
+                                                                        family_name_certifiers VARCHAR[] DEFAULT NULL)
+    RETURNS TABLE
+            (
+                family_name_certification VARCHAR,
+                total_identities        BIGINT,
+                resolvable              BIGINT,
+                to_update               BIGINT,
+                to_insert               BIGINT,
+                no_birthdate            BIGINT,
+                unknown_label           BIGINT,
+                ambiguous               BIGINT,
+                sample_customer_ids     TEXT
+            )
+AS
+$$
+BEGIN
+    RETURN QUERY
+        WITH missing AS (SELECT m.id_identity,
+                                m.customer_id,
+                                m.resolution_status,
+                                m.code_row_exists,
+                                ATTRIBUTE_CERTIFIER(m.id_identity, attribute_id_family_name) AS certification
+                         FROM GET_MISSING_CITY_CODES(attribute_id_birthplace_code,
+                                                     attribute_id_birthplace,
+                                                     attribute_id_birthcountry_code,
+                                                     attribute_id_birthdate,
+                                                     france_country_code,
+                                                     attribute_id_family_name => attribute_id_family_name,
+                                                     family_name_certifiers => family_name_certifiers) m)
+        SELECT (CASE WHEN GROUPING(ms.certification) = 1 THEN 'TOTAL' ELSE ms.certification END)::VARCHAR,
+               COUNT(*),
+               COUNT(*) FILTER (WHERE ms.resolution_status = 'RESOLVABLE'),
+               COUNT(*) FILTER (WHERE ms.resolution_status = 'RESOLVABLE' AND ms.code_row_exists),
+               COUNT(*) FILTER (WHERE ms.resolution_status = 'RESOLVABLE' AND NOT ms.code_row_exists),
+               COUNT(*) FILTER (WHERE ms.resolution_status = 'NO_BIRTHDATE'),
+               COUNT(*) FILTER (WHERE ms.resolution_status = 'UNKNOWN_LABEL'),
+               COUNT(*) FILTER (WHERE ms.resolution_status = 'AMBIGUOUS'),
+               ARRAY_TO_STRING((ARRAY_AGG(ms.customer_id ORDER BY ms.id_identity))[1:sample_size], ',')
+        FROM missing ms
+        GROUP BY ROLLUP (ms.certification)
+        ORDER BY GROUPING(ms.certification), COUNT(*) DESC, ms.certification;
+END
+$$
+    LANGUAGE plpgsql;
+
+----------------------------------------------------------
 -- A. Détail par libellé de commune : code(s) trouvé(s), nombre d'identités,
 -- nombre corrigeables et un échantillon de customer_id.
 ----------------------------------------------------------
@@ -262,7 +390,9 @@ CREATE
                                                  attribute_id_birthcountry_code INTEGER default 57,
                                                  attribute_id_birthdate INTEGER default 5,
                                                  sample_size INTEGER DEFAULT 5,
-                                                 france_country_code VARCHAR DEFAULT '99100')
+                                                 france_country_code VARCHAR DEFAULT '99100',
+                                                 attribute_id_family_name INTEGER DEFAULT 3,
+                                                 family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 value             VARCHAR,
@@ -284,7 +414,9 @@ BEGIN
                                     attribute_id_birthplace,
                                     attribute_id_birthcountry_code,
                                     attribute_id_birthdate,
-                                    france_country_code) m
+                                    france_country_code,
+                                    attribute_id_family_name => attribute_id_family_name,
+                                    family_name_certifiers => family_name_certifiers) m
         GROUP BY m.birthplace
         ORDER BY COUNT(*) DESC;
 END
@@ -313,7 +445,9 @@ CREATE
                                                      history_author_name VARCHAR DEFAULT 'script_fix_city_codes',
                                                      history_client_code VARCHAR DEFAULT 'direct_in_DB',
                                                      touch_identity BOOLEAN DEFAULT FALSE,
-                                                     france_country_code VARCHAR DEFAULT '99100')
+                                                     france_country_code VARCHAR DEFAULT '99100',
+                                                     attribute_id_family_name INTEGER DEFAULT 3,
+                                                     family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
 AS
 $$
 DECLARE
@@ -360,7 +494,9 @@ BEGIN
                                 attribute_id_birthplace,
                                 attribute_id_birthcountry_code,
                                 attribute_id_birthdate,
-                                france_country_code) m
+                                france_country_code,
+                                attribute_id_family_name => attribute_id_family_name,
+                                family_name_certifiers => family_name_certifiers) m
     WHERE m.resolution_status = 'RESOLVABLE';
     ALTER TABLE tmp_fix_city_codes ADD PRIMARY KEY (id_identity);
 
@@ -532,7 +668,9 @@ CREATE
                                               attribute_id_birthdate INTEGER default 5,
                                               strict_label BOOLEAN DEFAULT FALSE,
                                               protected_certifiers VARCHAR[] DEFAULT ARRAY ['fccertifier', 'fc'],
-                                              france_country_code VARCHAR DEFAULT '99100')
+                                              france_country_code VARCHAR DEFAULT '99100',
+                                              attribute_id_family_name INTEGER DEFAULT 3,
+                                              family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 id_identity       INTEGER,
@@ -583,7 +721,9 @@ BEGIN
                               AND attrcitycode.attribute_value <> ''
                               -- (écrit sans COALESCE pour que le planificateur estime bien le volume)
                               AND (idt.is_deleted = 0 OR idt.is_deleted IS NULL)
-                              AND (idt.is_merged = 0 OR idt.is_merged IS NULL)),
+                              AND (idt.is_merged = 0 OR idt.is_merged IS NULL)
+                              -- filtre sur la certification du nom de famille
+                              AND (family_name_certifiers IS NULL OR ATTRIBUTE_CERTIFIER(idt.id_identity, attribute_id_family_name) = ANY (family_name_certifiers))),
              -- Jointure par égalité sur le code (jointure hash), agrégée par identité :
              -- libellés attendus et correspondance du libellé actuel, à la date et toutes périodes
              referenced AS (SELECT c.id_identity,
@@ -664,7 +804,9 @@ CREATE
                                                       sample_size INTEGER DEFAULT 20,
                                                       strict_label BOOLEAN DEFAULT FALSE,
                                                       protected_certifiers VARCHAR[] DEFAULT ARRAY ['fccertifier', 'fc'],
-                                                      france_country_code VARCHAR DEFAULT '99100')
+                                                      france_country_code VARCHAR DEFAULT '99100',
+                                                      attribute_id_family_name INTEGER DEFAULT 3,
+                                                      family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 total_identities  BIGINT,
@@ -687,7 +829,9 @@ BEGIN
                                                   attribute_id_birthdate,
                                                   strict_label,
                                                   protected_certifiers,
-                                                  france_country_code))
+                                                  france_country_code,
+                                                  attribute_id_family_name => attribute_id_family_name,
+                                                  family_name_certifiers => family_name_certifiers))
         SELECT COUNT(*),
                COUNT(*) FILTER (WHERE w.resolution_status = 'RESOLVABLE'),
                COUNT(*) FILTER (WHERE w.resolution_status = 'RESOLVABLE' AND w.label_row_exists),
@@ -718,7 +862,9 @@ CREATE
                                                 sample_size INTEGER DEFAULT 5,
                                                 strict_label BOOLEAN DEFAULT FALSE,
                                                 protected_certifiers VARCHAR[] DEFAULT ARRAY ['fccertifier', 'fc'],
-                                                france_country_code VARCHAR DEFAULT '99100')
+                                                france_country_code VARCHAR DEFAULT '99100',
+                                                attribute_id_family_name INTEGER DEFAULT 3,
+                                                family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 city_code          VARCHAR,
@@ -746,7 +892,9 @@ BEGIN
                                    attribute_id_birthdate,
                                    strict_label,
                                    protected_certifiers,
-                                   france_country_code) w
+                                   france_country_code,
+                                   attribute_id_family_name => attribute_id_family_name,
+                                   family_name_certifiers => family_name_certifiers) w
         GROUP BY w.city_code, w.current_label
         ORDER BY COUNT(*) DESC;
 END
@@ -777,7 +925,9 @@ CREATE
                                                    touch_identity BOOLEAN DEFAULT FALSE,
                                                    strict_label BOOLEAN DEFAULT FALSE,
                                                    protected_certifiers VARCHAR[] DEFAULT ARRAY ['fccertifier', 'fc'],
-                                                   france_country_code VARCHAR DEFAULT '99100')
+                                                   france_country_code VARCHAR DEFAULT '99100',
+                                                   attribute_id_family_name INTEGER DEFAULT 3,
+                                                   family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
 AS
 $$
 DECLARE
@@ -817,7 +967,9 @@ BEGIN
                                attribute_id_birthdate,
                                strict_label,
                                protected_certifiers,
-                               france_country_code) w
+                               france_country_code,
+                               attribute_id_family_name => attribute_id_family_name,
+                               family_name_certifiers => family_name_certifiers) w
     WHERE w.resolution_status = 'RESOLVABLE';
     ALTER TABLE tmp_fix_city_labels ADD PRIMARY KEY (id_identity);
 
