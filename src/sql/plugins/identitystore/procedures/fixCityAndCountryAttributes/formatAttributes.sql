@@ -6,6 +6,54 @@
 ----------------------------------------------------------
 
 -- Remove the previous signatures (the parameters changed, CREATE OR REPLACE would create an overload)
+----------------------------------------------------------
+-- Filtre par certification du nom de famille (family_name), commun à tous les scripts :
+--   attribute_id_family_name : id de l'attribut family_name (3 par défaut)
+--   family_name_certifiers   : certifier_code acceptés pour le nom de famille de l'identité
+--                              (défaut ARRAY['DEC']) ; 'unknown' = nom non certifié ou absent ;
+--                              NULL = pas de filtre (toutes les identités).
+--   ex : CALL UPDATE_CITY_CODE_BY_LIBELLE(family_name_certifiers => ARRAY['DEC', 'unknown']);
+--
+-- Les signatures ayant changé, les anciennes versions des routines de ce fichier sont supprimées
+-- d'abord (sinon CREATE OR REPLACE créerait une surcharge et les appels sans argument
+-- deviendraient ambigus).
+----------------------------------------------------------
+DO
+$$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN SELECT p.oid::REGPROCEDURE AS signature, p.prokind
+             FROM pg_proc p
+             WHERE p.pronamespace = CURRENT_SCHEMA()::REGNAMESPACE
+               AND p.proname IN ('count_uncapped_attribute', 'count_uninitcap_attributes', 'count_untrimmed_attributes', 'format_initcap_attributes', 'format_trim_attributes', 'format_uppercase_attributes')
+        LOOP
+            EXECUTE FORMAT('DROP %s %s', CASE r.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, r.signature);
+        END LOOP;
+END
+$$;
+
+----------------------------------------------------------
+-- Code du certificateur d'un attribut d'une identité, 'unknown' si l'attribut
+-- est absent ou non certifié.
+----------------------------------------------------------
+CREATE
+    OR REPLACE FUNCTION ATTRIBUTE_CERTIFIER(p_id_identity INTEGER, p_id_attribute INTEGER)
+    RETURNS VARCHAR
+AS
+$$
+SELECT COALESCE((SELECT cert.certifier_code
+                 FROM identitystore_identity_attribute attr
+                          JOIN identitystore_identity_attribute_certificate cert
+                               ON cert.id_attribute_certificate = attr.id_certification
+                 WHERE attr.id_identity = p_id_identity
+                   AND attr.id_attribute = p_id_attribute
+                   AND attr.id_certification <> 0), 'unknown')::VARCHAR
+$$
+    LANGUAGE sql
+    STABLE
+    PARALLEL SAFE;
+
 DROP FUNCTION IF EXISTS COUNT_UNTRIMMED_ATTRIBUTES();
 DROP PROCEDURE IF EXISTS FORMAT_TRIM_ATTRIBUTES();
 DROP FUNCTION IF EXISTS COUNT_UNCAPPED_ATTRIBUTE(INTEGER);
@@ -20,7 +68,9 @@ DROP PROCEDURE IF EXISTS FORMAT_INITCAP_ATTRIBUTES(INTEGER);
 -- Usage : SELECT * FROM COUNT_UNTRIMMED_ATTRIBUTES(1);  SELECT * FROM COUNT_UNTRIMMED_ATTRIBUTES(1, 50);
 ----------------------------------------------------------
 CREATE
-    OR REPLACE FUNCTION COUNT_UNTRIMMED_ATTRIBUTES(attribute_id INTEGER, sample_size INTEGER DEFAULT 20)
+    OR REPLACE FUNCTION COUNT_UNTRIMMED_ATTRIBUTES(attribute_id INTEGER, sample_size INTEGER DEFAULT 20,
+                                                   attribute_id_family_name INTEGER DEFAULT 3,
+                                                   family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 value      VARCHAR,
@@ -36,6 +86,7 @@ BEGIN
                ARRAY_TO_STRING((ARRAY_AGG(attr.id_identity ORDER BY attr.id_identity))[1:sample_size], ',')
         FROM identitystore_identity_attribute attr
         WHERE attr.id_attribute = attribute_id
+          AND (family_name_certifiers IS NULL OR ATTRIBUTE_CERTIFIER(attr.id_identity, attribute_id_family_name) = ANY (family_name_certifiers))
           AND attr.attribute_value ~ '^\s|\s$|\s\s|[\t\n\r\f\v]'
         GROUP BY attr.attribute_value
         ORDER BY count DESC;
@@ -51,7 +102,9 @@ $$
 -- Usage : CALL FORMAT_TRIM_ATTRIBUTES(1);  CALL FORMAT_TRIM_ATTRIBUTES(1, 50000);
 ----------------------------------------------------------
 CREATE
-    OR REPLACE PROCEDURE FORMAT_TRIM_ATTRIBUTES(attribute_id INTEGER, batch_size INTEGER DEFAULT 10000)
+    OR REPLACE PROCEDURE FORMAT_TRIM_ATTRIBUTES(attribute_id INTEGER, batch_size INTEGER DEFAULT 10000,
+                                                attribute_id_family_name INTEGER DEFAULT 3,
+                                                family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
 AS
 $$
 DECLARE
@@ -78,6 +131,7 @@ BEGIN
             SET attribute_value = TRIM(REGEXP_REPLACE(attribute_value, '\s+', ' ', 'g'))
             WHERE id_attribute = attribute_id
               AND id_identity >= v_start
+              AND (family_name_certifiers IS NULL OR ATTRIBUTE_CERTIFIER(id_identity, attribute_id_family_name) = ANY (family_name_certifiers))
               AND id_identity < v_start + batch_size
               AND attribute_value ~ '^\s|\s$|\s\s|[\t\n\r\f\v]';
             GET DIAGNOSTICS v_rows = ROW_COUNT;
@@ -119,7 +173,9 @@ $$
 -- Usage : SELECT * FROM COUNT_UNCAPPED_ATTRIBUTE(1);  SELECT * FROM COUNT_UNCAPPED_ATTRIBUTE(1, 50);
 ----------------------------------------------------------
 CREATE
-    OR REPLACE FUNCTION COUNT_UNCAPPED_ATTRIBUTE(attribute_id INTEGER, sample_size INTEGER DEFAULT 20)
+    OR REPLACE FUNCTION COUNT_UNCAPPED_ATTRIBUTE(attribute_id INTEGER, sample_size INTEGER DEFAULT 20,
+                                                 attribute_id_family_name INTEGER DEFAULT 3,
+                                                 family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 value      VARCHAR,
@@ -135,6 +191,7 @@ BEGIN
                ARRAY_TO_STRING((ARRAY_AGG(attr.id_identity ORDER BY attr.id_identity))[1:sample_size], ',')
         FROM identitystore_identity_attribute attr
         WHERE attr.id_attribute = attribute_id
+          AND (family_name_certifiers IS NULL OR ATTRIBUTE_CERTIFIER(attr.id_identity, attribute_id_family_name) = ANY (family_name_certifiers))
           AND attr.attribute_value <> TO_UPPER_UNACCENT(attr.attribute_value)
         GROUP BY attr.attribute_value
         ORDER BY count DESC;
@@ -179,7 +236,9 @@ $$
 -- Usage : SELECT * FROM COUNT_UNINITCAP_ATTRIBUTES(1);  SELECT * FROM COUNT_UNINITCAP_ATTRIBUTES(1, 50);
 ----------------------------------------------------------
 CREATE
-    OR REPLACE FUNCTION COUNT_UNINITCAP_ATTRIBUTES(attribute_id INTEGER, sample_size INTEGER DEFAULT 20)
+    OR REPLACE FUNCTION COUNT_UNINITCAP_ATTRIBUTES(attribute_id INTEGER, sample_size INTEGER DEFAULT 20,
+                                                   attribute_id_family_name INTEGER DEFAULT 3,
+                                                   family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 value      VARCHAR,
@@ -195,6 +254,7 @@ BEGIN
                ARRAY_TO_STRING((ARRAY_AGG(attr.id_identity ORDER BY attr.id_identity))[1:sample_size], ',')
         FROM identitystore_identity_attribute attr
         WHERE attr.id_attribute = attribute_id
+          AND (family_name_certifiers IS NULL OR ATTRIBUTE_CERTIFIER(attr.id_identity, attribute_id_family_name) = ANY (family_name_certifiers))
           AND attr.attribute_value <> TO_INITCAP_UNACCENT(attr.attribute_value)
         GROUP BY attr.attribute_value
         ORDER BY count DESC;
@@ -210,7 +270,9 @@ $$
 -- Usage : CALL FORMAT_UPPERCASE_ATTRIBUTES(1);  CALL FORMAT_UPPERCASE_ATTRIBUTES(1, 50000);
 ----------------------------------------------------------
 CREATE
-    OR REPLACE PROCEDURE FORMAT_UPPERCASE_ATTRIBUTES(attribute_id INTEGER, batch_size INTEGER DEFAULT 10000)
+    OR REPLACE PROCEDURE FORMAT_UPPERCASE_ATTRIBUTES(attribute_id INTEGER, batch_size INTEGER DEFAULT 10000,
+                                                     attribute_id_family_name INTEGER DEFAULT 3,
+                                                     family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
 AS
 $$
 DECLARE
@@ -237,6 +299,7 @@ BEGIN
             SET attribute_value = TO_UPPER_UNACCENT(attribute_value)
             WHERE id_attribute = attribute_id
               AND id_identity >= v_start
+              AND (family_name_certifiers IS NULL OR ATTRIBUTE_CERTIFIER(id_identity, attribute_id_family_name) = ANY (family_name_certifiers))
               AND id_identity < v_start + batch_size
               AND attribute_value <> TO_UPPER_UNACCENT(attribute_value);
             GET DIAGNOSTICS v_rows = ROW_COUNT;
@@ -260,7 +323,9 @@ $$
 -- Usage : CALL FORMAT_INITCAP_ATTRIBUTES(1);  CALL FORMAT_INITCAP_ATTRIBUTES(1, 50000);
 ----------------------------------------------------------
 CREATE
-    OR REPLACE PROCEDURE FORMAT_INITCAP_ATTRIBUTES(attribute_id INTEGER, batch_size INTEGER DEFAULT 10000)
+    OR REPLACE PROCEDURE FORMAT_INITCAP_ATTRIBUTES(attribute_id INTEGER, batch_size INTEGER DEFAULT 10000,
+                                                   attribute_id_family_name INTEGER DEFAULT 3,
+                                                   family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
 AS
 $$
 DECLARE
@@ -287,6 +352,7 @@ BEGIN
             SET attribute_value = TO_INITCAP_UNACCENT(attribute_value)
             WHERE id_attribute = attribute_id
               AND id_identity >= v_start
+              AND (family_name_certifiers IS NULL OR ATTRIBUTE_CERTIFIER(id_identity, attribute_id_family_name) = ANY (family_name_certifiers))
               AND id_identity < v_start + batch_size
               AND attribute_value <> TO_INITCAP_UNACCENT(attribute_value);
             GET DIAGNOSTICS v_rows = ROW_COUNT;

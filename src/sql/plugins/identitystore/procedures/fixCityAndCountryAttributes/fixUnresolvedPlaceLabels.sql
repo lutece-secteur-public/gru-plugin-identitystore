@@ -36,7 +36,8 @@
 -- Suppression (même règle que l'application quand un attribut est vidé) :
 --   - DELETE de la ligne identitystore_identity_attribute (si la valeur n'a pas changé entre-temps),
 --   - historique : change_type = 1, change_satus = 'removed', attribute_value = valeur supprimée,
---   - la ligne de certification éventuelle n'est pas supprimée (comme l'application).
+--   - la ligne de certification de l'attribut supprimé (identitystore_identity_attribute_certificate)
+--     est supprimée aussi, sauf si un autre attribut y fait encore référence.
 ----------------------------------------------------------
 ----------------------------------------------------------
 
@@ -44,12 +45,62 @@
 ----------------------------------------------------------
 -- 1. Libellés de pays de naissance sans code et non résolus, regroupés par libellé et statut
 ----------------------------------------------------------
+----------------------------------------------------------
+-- Filtre par certification du nom de famille (family_name), commun à tous les scripts :
+--   attribute_id_family_name : id de l'attribut family_name (3 par défaut)
+--   family_name_certifiers   : certifier_code acceptés pour le nom de famille de l'identité
+--                              (défaut ARRAY['DEC']) ; 'unknown' = nom non certifié ou absent ;
+--                              NULL = pas de filtre (toutes les identités).
+--   ex : CALL UPDATE_CITY_CODE_BY_LIBELLE(family_name_certifiers => ARRAY['DEC', 'unknown']);
+--
+-- Les signatures ayant changé, les anciennes versions des routines de ce fichier sont supprimées
+-- d'abord (sinon CREATE OR REPLACE créerait une surcharge et les appels sans argument
+-- deviendraient ambigus).
+----------------------------------------------------------
+DO
+$$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN SELECT p.oid::REGPROCEDURE AS signature, p.prokind
+             FROM pg_proc p
+             WHERE p.pronamespace = CURRENT_SCHEMA()::REGNAMESPACE
+               AND p.proname IN ('delete_unresolved_city_labels', 'delete_unresolved_country_labels', 'list_unresolved_city_labels', 'list_unresolved_country_labels')
+        LOOP
+            EXECUTE FORMAT('DROP %s %s', CASE r.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, r.signature);
+        END LOOP;
+END
+$$;
+
+----------------------------------------------------------
+-- Code du certificateur d'un attribut d'une identité, 'unknown' si l'attribut
+-- est absent ou non certifié.
+----------------------------------------------------------
+CREATE
+    OR REPLACE FUNCTION ATTRIBUTE_CERTIFIER(p_id_identity INTEGER, p_id_attribute INTEGER)
+    RETURNS VARCHAR
+AS
+$$
+SELECT COALESCE((SELECT cert.certifier_code
+                 FROM identitystore_identity_attribute attr
+                          JOIN identitystore_identity_attribute_certificate cert
+                               ON cert.id_attribute_certificate = attr.id_certification
+                 WHERE attr.id_identity = p_id_identity
+                   AND attr.id_attribute = p_id_attribute
+                   AND attr.id_certification <> 0), 'unknown')::VARCHAR
+$$
+    LANGUAGE sql
+    STABLE
+    PARALLEL SAFE;
+
 DROP FUNCTION IF EXISTS LIST_UNRESOLVED_COUNTRY_LABELS(INTEGER, INTEGER, INTEGER, INTEGER);
 CREATE
     OR REPLACE FUNCTION LIST_UNRESOLVED_COUNTRY_LABELS(attribute_id_birthcountry_code INTEGER default 57,
                                                        attribute_id_birthcountry INTEGER default 7,
                                                        attribute_id_birthdate INTEGER default 5,
-                                                       sample_size INTEGER DEFAULT 5)
+                                                       sample_size INTEGER DEFAULT 5,
+                                                       attribute_id_family_name INTEGER DEFAULT 3,
+                                                       family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 label                VARCHAR,
@@ -69,7 +120,9 @@ BEGIN
                                                    ',')                                                       AS sample
                             FROM GET_MISSING_COUNTRY_CODES(attribute_id_birthcountry_code,
                                                            attribute_id_birthcountry,
-                                                           attribute_id_birthdate) m
+                                                           attribute_id_birthdate,
+                                                           attribute_id_family_name => attribute_id_family_name,
+                                                           family_name_certifiers => family_name_certifiers) m
                             WHERE m.resolution_status <> 'RESOLVABLE'
                             GROUP BY m.birthcountry, m.resolution_status),
          -- Formes normalisées des libellés du référentiel, calculées une seule fois
@@ -101,7 +154,9 @@ CREATE
                                                     attribute_id_birthcountry_code INTEGER default 57,
                                                     attribute_id_birthdate INTEGER default 5,
                                                     sample_size INTEGER DEFAULT 5,
-                                                    france_country_code VARCHAR DEFAULT '99100')
+                                                    france_country_code VARCHAR DEFAULT '99100',
+                                                    attribute_id_family_name INTEGER DEFAULT 3,
+                                                    family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 label                VARCHAR,
@@ -123,7 +178,9 @@ BEGIN
                                                         attribute_id_birthplace,
                                                         attribute_id_birthcountry_code,
                                                         attribute_id_birthdate,
-                                                        france_country_code) m
+                                                        france_country_code,
+                                                        attribute_id_family_name => attribute_id_family_name,
+                                                        family_name_certifiers => family_name_certifiers) m
                             WHERE m.resolution_status <> 'RESOLVABLE'
                             GROUP BY m.birthplace, m.resolution_status),
          -- Formes normalisées des libellés du référentiel, calculées une seule fois
@@ -153,15 +210,21 @@ $$
 -- (id_identity, attribute_value), pour l'attribut attribute_id, avec une ligne d'historique
 -- par suppression. Procédure interne, appelée par DELETE_UNRESOLVED_COUNTRY_LABELS et
 -- DELETE_UNRESOLVED_CITY_LABELS.
+--   cascade_attribute_ids : attributs supprimés en plus, quelle que soit leur valeur, pour
+--                           chaque identité dont l'attribut principal a été supprimé
+--                           (ex : birthplace et birthplace_code quand birthcountry est supprimé),
+--                           avec une ligne d'historique chacun.
 ----------------------------------------------------------
 DROP PROCEDURE IF EXISTS DELETE_ATTRIBUTES_FROM_TMP(INTEGER, INTEGER, VARCHAR, VARCHAR, VARCHAR, BOOLEAN);
+DROP PROCEDURE IF EXISTS DELETE_ATTRIBUTES_FROM_TMP(INTEGER, INTEGER, VARCHAR, VARCHAR, VARCHAR, BOOLEAN, INTEGER[]);
 CREATE
     OR REPLACE PROCEDURE DELETE_ATTRIBUTES_FROM_TMP(attribute_id INTEGER,
                                                     batch_size INTEGER,
                                                     history_author_name VARCHAR,
                                                     history_client_code VARCHAR,
                                                     history_message VARCHAR,
-                                                    touch_identity BOOLEAN)
+                                                    touch_identity BOOLEAN,
+                                                    cascade_attribute_ids INTEGER[] DEFAULT NULL)
 AS
 $$
 DECLARE
@@ -172,6 +235,10 @@ DECLARE
     v_nb_deleted    BIGINT;
     v_nb_history    BIGINT;
     v_nb_touched    BIGINT;
+    v_nb_cascaded   BIGINT;
+    v_sum_cascaded  BIGINT  := 0;
+    v_nb_uncert     BIGINT;
+    v_sum_uncert    BIGINT  := 0;
     v_sum_deleted   BIGINT  := 0;
     v_sum_history   BIGINT  := 0;
     v_batch_num     INTEGER := 0;
@@ -207,6 +274,37 @@ BEGIN
                          AND attr.id_attribute = attribute_id
                          AND attr.attribute_value IS NOT DISTINCT FROM b.attribute_value
                      RETURNING attr.id_identity, attr.attribute_value, attr.id_certification),
+             -- Attributs liés supprimés avec l'attribut principal (quelle que soit leur valeur)
+             cascaded AS (
+                 DELETE FROM identitystore_identity_attribute attr
+                     USING deleted d
+                     WHERE attr.id_identity = d.id_identity
+                         AND attr.id_attribute = ANY (cascade_attribute_ids)
+                     RETURNING attr.id_identity, attr.id_attribute, attr.attribute_value, attr.id_certification),
+             all_deleted AS (SELECT d.id_identity, attribute_id AS id_attribute, v_attribute_key AS attribute_key,
+                                    d.attribute_value, d.id_certification, history_message AS message
+                             FROM deleted d
+                             UNION ALL
+                             SELECT c.id_identity, c.id_attribute, ra.key_name, c.attribute_value, c.id_certification,
+                                    'Suppression liée à la suppression de l''attribut ' || v_attribute_key
+                             FROM cascaded c
+                                      JOIN identitystore_ref_attribute ra ON ra.id_attribute = c.id_attribute),
+             -- Certifications des attributs supprimés, sauf si un autre attribut y fait encore
+             -- référence (toutes les CTE voient l'état d'avant la requête : les lignes supprimées
+             -- ci-dessus sont donc exclues explicitement). L'historique lit encore la certification.
+             uncertified AS (
+                 DELETE FROM identitystore_identity_attribute_certificate cert
+                     WHERE cert.id_attribute_certificate IN (SELECT ad.id_certification
+                                                             FROM all_deleted ad
+                                                             WHERE ad.id_certification <> 0)
+                         AND NOT EXISTS (SELECT 1
+                                         FROM identitystore_identity_attribute other
+                                         WHERE other.id_certification = cert.id_attribute_certificate
+                                           AND NOT EXISTS (SELECT 1
+                                                           FROM all_deleted ad
+                                                           WHERE ad.id_identity = other.id_identity
+                                                             AND ad.id_attribute = other.id_attribute))
+                     RETURNING cert.id_attribute_certificate),
              -- Une ligne d'historique par suppression (statut 'removed', comme l'application)
              history AS (
                  INSERT INTO identitystore_identity_attribute_history (change_type, change_satus, change_message,
@@ -214,10 +312,10 @@ BEGIN
                                                                        id_identity, attribute_key, attribute_value,
                                                                        certification_process, certification_date,
                                                                        modification_date)
-                     SELECT 1, 'removed', LEFT(history_message, 255), 'application', history_author_name,
-                            history_client_code, d.id_identity, v_attribute_key, d.attribute_value,
+                     SELECT 1, 'removed', LEFT(d.message, 255), 'application', history_author_name,
+                            history_client_code, d.id_identity, d.attribute_key, d.attribute_value,
                             cert.certifier_code, cert.certificate_date, NOW()
-                     FROM deleted d
+                     FROM all_deleted d
                               LEFT JOIN identitystore_identity_attribute_certificate cert
                                         ON cert.id_attribute_certificate = d.id_certification
                      RETURNING id_identity),
@@ -230,8 +328,10 @@ BEGIN
         SELECT (SELECT MAX(b.id_identity) FROM batch b),
                (SELECT COUNT(*) FROM deleted),
                (SELECT COUNT(*) FROM history),
-               (SELECT COUNT(*) FROM touched)
-        INTO v_batch_last_id, v_nb_deleted, v_nb_history, v_nb_touched;
+               (SELECT COUNT(*) FROM touched),
+               (SELECT COUNT(*) FROM cascaded),
+               (SELECT COUNT(*) FROM uncertified)
+        INTO v_batch_last_id, v_nb_deleted, v_nb_history, v_nb_touched, v_nb_cascaded, v_nb_uncert;
 
         EXIT WHEN v_batch_last_id IS NULL;
 
@@ -239,17 +339,19 @@ BEGIN
         v_batch_num := v_batch_num + 1;
         v_sum_deleted := v_sum_deleted + v_nb_deleted;
         v_sum_history := v_sum_history + v_nb_history;
+        v_sum_cascaded := v_sum_cascaded + v_nb_cascaded;
+        v_sum_uncert := v_sum_uncert + v_nb_uncert;
 
         COMMIT;
 
-        RAISE NOTICE 'Batch % (jusqu''à id_identity %) : % supprimés, % historisés - cumul % / %',
-            v_batch_num, v_last_id, v_nb_deleted, v_nb_history, v_sum_deleted, v_total;
+        RAISE NOTICE 'Batch % (jusqu''à id_identity %) : % supprimés (+ % attributs liés), % certifications supprimées, % historisés - cumul % / %',
+            v_batch_num, v_last_id, v_nb_deleted, v_nb_cascaded, v_nb_uncert, v_nb_history, v_sum_deleted, v_total;
     END LOOP;
 
     DROP TABLE IF EXISTS tmp_delete_labels;
 
-    RAISE NOTICE 'Terminé : % attributs % supprimés, % lignes d''historique (% candidats)',
-        v_sum_deleted, v_attribute_key, v_sum_history, v_total;
+    RAISE NOTICE 'Terminé : % attributs % supprimés, % attributs liés supprimés, % certifications supprimées, % lignes d''historique (% candidats)',
+        v_sum_deleted, v_attribute_key, v_sum_cascaded, v_sum_uncert, v_sum_history, v_total;
 END
 $$
     LANGUAGE plpgsql;
@@ -260,9 +362,13 @@ $$
 --   statuses          : statuts à supprimer (défaut : tous les non résolus)
 --   keep_known_labels : FALSE (défaut) = supprime aussi les libellés qui existent dans geocodes_country
 --                       (non dépréciés) ; TRUE = les conserve (ex : ESPAGNE sans date de naissance)
+--   delete_birthplace : TRUE (défaut) = quand le pays est supprimé, supprime aussi la commune
+--                       (birthplace) et le code commune (birthplace_code) de l'identité s'ils
+--                       existent, avec une ligne d'historique chacun
 --
 -- Usage :
 --   CALL DELETE_UNRESOLVED_COUNTRY_LABELS();
+--   CALL DELETE_UNRESOLVED_COUNTRY_LABELS(delete_birthplace => FALSE);   -- garde la commune
 --   CALL DELETE_UNRESOLVED_COUNTRY_LABELS(keep_known_labels => TRUE);
 --   CALL DELETE_UNRESOLVED_COUNTRY_LABELS(statuses => ARRAY['UNKNOWN_LABEL']);
 --
@@ -278,7 +384,12 @@ CREATE
                                                           keep_known_labels BOOLEAN DEFAULT FALSE,
                                                           history_author_name VARCHAR DEFAULT 'script_delete_unresolved_country_labels',
                                                           history_client_code VARCHAR DEFAULT 'direct_in_DB',
-                                                          touch_identity BOOLEAN DEFAULT FALSE)
+                                                          touch_identity BOOLEAN DEFAULT FALSE,
+                                                          attribute_id_family_name INTEGER DEFAULT 3,
+                                                          family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'],
+                                                          delete_birthplace BOOLEAN DEFAULT TRUE,
+                                                          attribute_id_birthplace INTEGER DEFAULT 6,
+                                                          attribute_id_birthplace_code INTEGER DEFAULT 56)
 AS
 $$
 BEGIN
@@ -287,7 +398,9 @@ BEGIN
     WITH unresolved AS (SELECT m.id_identity, m.birthcountry
                         FROM GET_MISSING_COUNTRY_CODES(attribute_id_birthcountry_code,
                                                        attribute_id_birthcountry,
-                                                       attribute_id_birthdate) m
+                                                       attribute_id_birthdate,
+                                                       attribute_id_family_name => attribute_id_family_name,
+                                                       family_name_certifiers => family_name_certifiers) m
                         WHERE m.resolution_status = ANY (statuses)),
          -- Formes normalisées des libellés du référentiel, calculées une seule fois
          -- (au lieu d'un parcours complet de geocodes_country par libellé)
@@ -306,7 +419,11 @@ BEGIN
     ALTER TABLE tmp_delete_labels ADD PRIMARY KEY (id_identity);
 
     CALL DELETE_ATTRIBUTES_FROM_TMP(attribute_id_birthcountry, batch_size, history_author_name, history_client_code,
-                                    'Suppression du libellé de pays sans code correspondant', touch_identity);
+                                    'Suppression du libellé de pays sans code correspondant', touch_identity,
+                                    CASE
+                                        WHEN delete_birthplace
+                                            THEN ARRAY [attribute_id_birthplace, attribute_id_birthplace_code]
+                                        END);
 END
 $$
     LANGUAGE plpgsql;
@@ -318,9 +435,13 @@ $$
 --   statuses          : statuts à supprimer (défaut : tous les non résolus)
 --   keep_known_labels : FALSE (défaut) = supprime aussi les libellés qui existent dans geocodes_city
 --                       (communes non dépréciées du pays france_country_code) ; TRUE = les conserve
+--   delete_birthplace_code : TRUE (défaut) = quand la commune est supprimée, supprime aussi la
+--                       ligne de code commune (birthplace_code, vide par construction) si elle
+--                       existe, avec une ligne d'historique
 --
 -- Usage :
 --   CALL DELETE_UNRESOLVED_CITY_LABELS();
+--   CALL DELETE_UNRESOLVED_CITY_LABELS(delete_birthplace_code => FALSE);
 --   CALL DELETE_UNRESOLVED_CITY_LABELS(keep_known_labels => TRUE);
 --   CALL DELETE_UNRESOLVED_CITY_LABELS(statuses => ARRAY['UNKNOWN_LABEL']);
 --
@@ -338,7 +459,10 @@ CREATE
                                                        history_author_name VARCHAR DEFAULT 'script_delete_unresolved_city_labels',
                                                        history_client_code VARCHAR DEFAULT 'direct_in_DB',
                                                        touch_identity BOOLEAN DEFAULT FALSE,
-                                                       france_country_code VARCHAR DEFAULT '99100')
+                                                       france_country_code VARCHAR DEFAULT '99100',
+                                                       attribute_id_family_name INTEGER DEFAULT 3,
+                                                       family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'],
+                                                       delete_birthplace_code BOOLEAN DEFAULT TRUE)
 AS
 $$
 BEGIN
@@ -349,7 +473,9 @@ BEGIN
                                                     attribute_id_birthplace,
                                                     attribute_id_birthcountry_code,
                                                     attribute_id_birthdate,
-                                                    france_country_code) m
+                                                    france_country_code,
+                                                    attribute_id_family_name => attribute_id_family_name,
+                                                    family_name_certifiers => family_name_certifiers) m
                         WHERE m.resolution_status = ANY (statuses)),
          -- Formes normalisées des libellés du référentiel, calculées une seule fois
          -- (au lieu d'un parcours complet de geocodes_city par libellé)
@@ -372,7 +498,8 @@ BEGIN
     ALTER TABLE tmp_delete_labels ADD PRIMARY KEY (id_identity);
 
     CALL DELETE_ATTRIBUTES_FROM_TMP(attribute_id_birthplace, batch_size, history_author_name, history_client_code,
-                                    'Suppression du libellé de commune sans code correspondant', touch_identity);
+                                    'Suppression du libellé de commune sans code correspondant', touch_identity,
+                                    CASE WHEN delete_birthplace_code THEN ARRAY [attribute_id_birthplace_code] END);
 END
 $$
     LANGUAGE plpgsql;

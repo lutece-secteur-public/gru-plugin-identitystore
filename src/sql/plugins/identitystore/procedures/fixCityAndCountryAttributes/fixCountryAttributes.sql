@@ -7,6 +7,7 @@
 --
 --   -- 1. Synthèse globale : nombres d'identités concernées + échantillon de customer_id
 --   SELECT * FROM COUNT_TOTAL_MISSING_COUNTRY_CODES(<id birthcountry_code>, <id birthcountry>, <id birthdate>, 20);
+--   SELECT * FROM COUNT_TOTAL_MISSING_COUNTRY_CODES_BY_CERTIFICATION();   -- détail par certification du nom de famille
 --
 --   -- 2. Détail par libellé : nombre d'identités + échantillon de customer_id
 --   SELECT * FROM COUNT_MISSING_COUNTRY_CODES(<id birthcountry_code>, <id birthcountry>, <id birthdate>, 5);
@@ -33,6 +34,54 @@
 ----------------------------------------------------------
 
 -- Anciennes signatures (le type de retour et les paramètres ont changé)
+----------------------------------------------------------
+-- Filtre par certification du nom de famille (family_name), commun à tous les scripts :
+--   attribute_id_family_name : id de l'attribut family_name (3 par défaut)
+--   family_name_certifiers   : certifier_code acceptés pour le nom de famille de l'identité
+--                              (défaut ARRAY['DEC']) ; 'unknown' = nom non certifié ou absent ;
+--                              NULL = pas de filtre (toutes les identités).
+--   ex : CALL UPDATE_CITY_CODE_BY_LIBELLE(family_name_certifiers => ARRAY['DEC', 'unknown']);
+--
+-- Les signatures ayant changé, les anciennes versions des routines de ce fichier sont supprimées
+-- d'abord (sinon CREATE OR REPLACE créerait une surcharge et les appels sans argument
+-- deviendraient ambigus).
+----------------------------------------------------------
+DO
+$$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN SELECT p.oid::REGPROCEDURE AS signature, p.prokind
+             FROM pg_proc p
+             WHERE p.pronamespace = CURRENT_SCHEMA()::REGNAMESPACE
+               AND p.proname IN ('count_missing_country_codes', 'count_total_missing_country_codes', 'count_total_missing_country_codes_by_certification', 'count_total_wrong_country_labels', 'count_wrong_country_labels', 'get_missing_country_codes', 'get_wrong_country_labels', 'update_country_code_by_libelle', 'update_country_label_by_code')
+        LOOP
+            EXECUTE FORMAT('DROP %s %s', CASE r.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, r.signature);
+        END LOOP;
+END
+$$;
+
+----------------------------------------------------------
+-- Code du certificateur d'un attribut d'une identité, 'unknown' si l'attribut
+-- est absent ou non certifié.
+----------------------------------------------------------
+CREATE
+    OR REPLACE FUNCTION ATTRIBUTE_CERTIFIER(p_id_identity INTEGER, p_id_attribute INTEGER)
+    RETURNS VARCHAR
+AS
+$$
+SELECT COALESCE((SELECT cert.certifier_code
+                 FROM identitystore_identity_attribute attr
+                          JOIN identitystore_identity_attribute_certificate cert
+                               ON cert.id_attribute_certificate = attr.id_certification
+                 WHERE attr.id_identity = p_id_identity
+                   AND attr.id_attribute = p_id_attribute
+                   AND attr.id_certification <> 0), 'unknown')::VARCHAR
+$$
+    LANGUAGE sql
+    STABLE
+    PARALLEL SAFE;
+
 DROP FUNCTION IF EXISTS COUNT_MISSING_COUNTRY_CODES(INTEGER, INTEGER);
 DROP PROCEDURE IF EXISTS UPDATE_COUNTRY_CODE_BY_LIBELLE(INTEGER, INTEGER, INTEGER);
 
@@ -44,18 +93,25 @@ CREATE
     RETURNS DATE
 AS
 $$
-BEGIN
-    IF date_value IS NULL OR date_value !~ '^\d{2}/\d{2}/\d{4}$' THEN
-        RETURN NULL;
-    END IF;
-    RETURN TO_DATE(date_value, date_format);
-EXCEPTION
-    WHEN OTHERS THEN
-        RETURN NULL;
-END
+-- Fonction SQL sans bloc d'exception (un bloc EXCEPTION plpgsql ouvre une sous-transaction
+-- à chaque appel : environ 3 fois plus lent sur un gros volume).
+-- Seul le format JJ/MM/AAAA est accepté (date_format est conservé pour compatibilité).
+-- Contrairement à TO_DATE, refuse aussi le jour 00, le mois 00 et l'année 0000.
+-- Les CASE imbriqués garantissent l'ordre des tests (MAKE_DATE n'est appelé que sur un mois valide).
+SELECT CASE
+           WHEN date_value IS NULL OR date_value !~ '^[0-9]{2}/[0-9]{2}/[0-9]{4}$'
+               OR SUBSTR(date_value, 7, 4)::INTEGER < 1
+               OR SUBSTR(date_value, 4, 2)::INTEGER NOT BETWEEN 1 AND 12 THEN NULL
+           WHEN SUBSTR(date_value, 1, 2)::INTEGER BETWEEN 1 AND
+                EXTRACT(DAY FROM MAKE_DATE(SUBSTR(date_value, 7, 4)::INTEGER, SUBSTR(date_value, 4, 2)::INTEGER, 1)
+                    + INTERVAL '1 month' - INTERVAL '1 day')
+               THEN MAKE_DATE(SUBSTR(date_value, 7, 4)::INTEGER, SUBSTR(date_value, 4, 2)::INTEGER,
+                              SUBSTR(date_value, 1, 2)::INTEGER)
+           END
 $$
-    LANGUAGE plpgsql
-    IMMUTABLE;
+    LANGUAGE sql
+    IMMUTABLE
+    PARALLEL SAFE;
 
 ----------------------------------------------------------
 -- Normalisation d'un libellé de pays pour la comparaison avec geocodes_country :
@@ -92,7 +148,9 @@ DROP FUNCTION IF EXISTS GET_MISSING_COUNTRY_CODES(INTEGER, INTEGER, INTEGER);
 CREATE
     OR REPLACE FUNCTION GET_MISSING_COUNTRY_CODES(attribute_id_birthcountry_code INTEGER default 57,
                                                   attribute_id_birthcountry INTEGER default 7,
-                                                  attribute_id_birthdate INTEGER default 5)
+                                                  attribute_id_birthdate INTEGER default 5,
+                                                  attribute_id_family_name INTEGER DEFAULT 3,
+                                                  family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 id_identity       INTEGER,
@@ -136,6 +194,8 @@ BEGIN
                               AND attrcountry.attribute_value <> ''
                               AND COALESCE(idt.is_deleted, 0) = 0
                               AND COALESCE(idt.is_merged, 0) = 0
+                              -- filtre sur la certification du nom de famille
+                              AND (family_name_certifiers IS NULL OR ATTRIBUTE_CERTIFIER(idt.id_identity, attribute_id_family_name) = ANY (family_name_certifiers))
                               AND (attrcountrycode.attribute_value IS NULL OR attrcountrycode.attribute_value = ''))
         SELECT c.id_identity,
                c.customer_id::VARCHAR,
@@ -168,7 +228,9 @@ CREATE
     OR REPLACE FUNCTION COUNT_TOTAL_MISSING_COUNTRY_CODES(attribute_id_birthcountry_code INTEGER default 57,
                                                           attribute_id_birthcountry INTEGER default 7,
                                                           attribute_id_birthdate INTEGER default 5,
-                                                          sample_size INTEGER DEFAULT 20)
+                                                          sample_size INTEGER DEFAULT 20,
+                                                          attribute_id_family_name INTEGER DEFAULT 3,
+                                                          family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 total_identities   BIGINT,
@@ -187,7 +249,9 @@ BEGIN
         WITH missing AS (SELECT *
                          FROM GET_MISSING_COUNTRY_CODES(attribute_id_birthcountry_code,
                                                         attribute_id_birthcountry,
-                                                        attribute_id_birthdate))
+                                                        attribute_id_birthdate,
+                                                        attribute_id_family_name => attribute_id_family_name,
+                                                        family_name_certifiers => family_name_certifiers))
         SELECT COUNT(*),
                COUNT(*) FILTER (WHERE m.resolution_status = 'RESOLVABLE'),
                COUNT(*) FILTER (WHERE m.resolution_status = 'RESOLVABLE' AND m.code_row_exists),
@@ -206,6 +270,64 @@ $$
     LANGUAGE plpgsql;
 
 ----------------------------------------------------------
+-- Même synthèse, détaillée par type de certification du nom de famille
+-- (certifier_code de la certification de l'attribut family_name) :
+-- une ligne par certificateur, 'unknown' pour un nom sans certification
+-- (ou absent), et une ligne 'TOTAL' en fin de résultat.
+-- Ici family_name_certifiers vaut NULL par défaut (toutes les certifications),
+-- pour que le détail soit complet ; il peut être restreint comme ailleurs.
+--   SELECT * FROM COUNT_TOTAL_MISSING_COUNTRY_CODES_BY_CERTIFICATION();
+----------------------------------------------------------
+CREATE
+    OR REPLACE FUNCTION COUNT_TOTAL_MISSING_COUNTRY_CODES_BY_CERTIFICATION(attribute_id_birthcountry_code INTEGER default 57,
+                                                                           attribute_id_birthcountry INTEGER default 7,
+                                                                           attribute_id_birthdate INTEGER default 5,
+                                                                           sample_size INTEGER DEFAULT 20,
+                                                                           attribute_id_family_name INTEGER DEFAULT 3,
+                                                                           family_name_certifiers VARCHAR[] DEFAULT NULL)
+    RETURNS TABLE
+            (
+                family_name_certification VARCHAR,
+                total_identities          BIGINT,
+                resolvable                BIGINT,
+                to_update                 BIGINT,
+                to_insert                 BIGINT,
+                no_birthdate              BIGINT,
+                unknown_label             BIGINT,
+                ambiguous                 BIGINT,
+                sample_customer_ids       TEXT
+            )
+AS
+$$
+BEGIN
+    RETURN QUERY
+        WITH missing AS (SELECT m.id_identity,
+                                m.customer_id,
+                                m.resolution_status,
+                                m.code_row_exists,
+                                ATTRIBUTE_CERTIFIER(m.id_identity, attribute_id_family_name) AS certification
+                         FROM GET_MISSING_COUNTRY_CODES(attribute_id_birthcountry_code,
+                                                        attribute_id_birthcountry,
+                                                        attribute_id_birthdate,
+                                                        attribute_id_family_name => attribute_id_family_name,
+                                                        family_name_certifiers => family_name_certifiers) m)
+        SELECT (CASE WHEN GROUPING(ms.certification) = 1 THEN 'TOTAL' ELSE ms.certification END)::VARCHAR,
+               COUNT(*),
+               COUNT(*) FILTER (WHERE ms.resolution_status = 'RESOLVABLE'),
+               COUNT(*) FILTER (WHERE ms.resolution_status = 'RESOLVABLE' AND ms.code_row_exists),
+               COUNT(*) FILTER (WHERE ms.resolution_status = 'RESOLVABLE' AND NOT ms.code_row_exists),
+               COUNT(*) FILTER (WHERE ms.resolution_status = 'NO_BIRTHDATE'),
+               COUNT(*) FILTER (WHERE ms.resolution_status = 'UNKNOWN_LABEL'),
+               COUNT(*) FILTER (WHERE ms.resolution_status = 'AMBIGUOUS'),
+               ARRAY_TO_STRING((ARRAY_AGG(ms.customer_id ORDER BY ms.id_identity))[1:sample_size], ',')
+        FROM missing ms
+        GROUP BY ROLLUP (ms.certification)
+        ORDER BY GROUPING(ms.certification), COUNT(*) DESC, ms.certification;
+END
+$$
+    LANGUAGE plpgsql;
+
+----------------------------------------------------------
 -- Détail par libellé de pays : nombre d'identités concernées, nombre
 -- corrigeables, code(s) résolu(s) et un échantillon de customer_id.
 ----------------------------------------------------------
@@ -214,7 +336,9 @@ CREATE
     OR REPLACE FUNCTION COUNT_MISSING_COUNTRY_CODES(attribute_id_birthcountry_code INTEGER default 57,
                                                     attribute_id_birthcountry INTEGER default 7,
                                                     attribute_id_birthdate INTEGER default 5,
-                                                    sample_size INTEGER DEFAULT 5)
+                                                    sample_size INTEGER DEFAULT 5,
+                                                    attribute_id_family_name INTEGER DEFAULT 3,
+                                                    family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 value             VARCHAR,
@@ -234,7 +358,9 @@ BEGIN
                ARRAY_TO_STRING((ARRAY_AGG(m.customer_id ORDER BY m.id_identity))[1:sample_size], ',')
         FROM GET_MISSING_COUNTRY_CODES(attribute_id_birthcountry_code,
                                        attribute_id_birthcountry,
-                                       attribute_id_birthdate) m
+                                       attribute_id_birthdate,
+                                       attribute_id_family_name => attribute_id_family_name,
+                                       family_name_certifiers => family_name_certifiers) m
         GROUP BY m.birthcountry
         ORDER BY COUNT(*) DESC;
 END
@@ -268,7 +394,9 @@ CREATE
                                                         history_author_name VARCHAR DEFAULT 'script_insert_missing_country_codes',
                                                         history_client_code VARCHAR DEFAULT 'direct_in_DB',
                                                         touch_identity BOOLEAN DEFAULT FALSE,
-                                                        france_code_without_birthdate VARCHAR DEFAULT '99100')
+                                                        france_code_without_birthdate VARCHAR DEFAULT '99100',
+                                                        attribute_id_family_name INTEGER DEFAULT 3,
+                                                        family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
 AS
 $$
 DECLARE
@@ -317,7 +445,9 @@ BEGIN
            m.code_row_exists
     FROM GET_MISSING_COUNTRY_CODES(attribute_id_birthcountry_code,
                                    attribute_id_birthcountry,
-                                   attribute_id_birthdate) m
+                                   attribute_id_birthdate,
+                                   attribute_id_family_name => attribute_id_family_name,
+                                   family_name_certifiers => family_name_certifiers) m
     WHERE m.resolution_status = 'RESOLVABLE'
        -- cas particulier : libellé FRANCE (tirets, accents, casse ignorés) sans date de naissance exploitable
        OR (france_code_without_birthdate IS NOT NULL
@@ -496,7 +626,9 @@ CREATE
     OR REPLACE FUNCTION GET_WRONG_COUNTRY_LABELS(attribute_id_birthcountry_code INTEGER default 57,
                                                  attribute_id_birthcountry INTEGER default 7,
                                                  attribute_id_birthdate INTEGER default 5,
-                                                 protected_certifiers VARCHAR[] DEFAULT ARRAY ['tototo'])  
+                                                 protected_certifiers VARCHAR[] DEFAULT ARRAY ['tototo'],
+                                                 attribute_id_family_name INTEGER DEFAULT 3,
+                                                 family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])  
     RETURNS TABLE
             (
                 id_identity       INTEGER,
@@ -535,7 +667,9 @@ BEGIN
                               AND attrcode.attribute_value IS NOT NULL
                               AND attrcode.attribute_value <> ''
                               AND COALESCE(idt.is_deleted, 0) = 0
-                              AND COALESCE(idt.is_merged, 0) = 0),
+                              AND COALESCE(idt.is_merged, 0) = 0
+                              -- filtre sur la certification du nom de famille
+                              AND (family_name_certifiers IS NULL OR ATTRIBUTE_CERTIFIER(idt.id_identity, attribute_id_family_name) = ANY (family_name_certifiers))),
              referenced AS (SELECT c.*,
                                    COALESCE(at_date.labels, all_periods.labels, ARRAY []::VARCHAR[]) AS ref_labels
                             FROM candidates c
@@ -585,7 +719,9 @@ CREATE
                                                          attribute_id_birthcountry INTEGER default 7,
                                                          attribute_id_birthdate INTEGER default 5,
                                                          sample_size INTEGER DEFAULT 20,
-                                                         protected_certifiers VARCHAR[] DEFAULT ARRAY ['fccertifier', 'fc'])
+                                                         protected_certifiers VARCHAR[] DEFAULT ARRAY ['fccertifier', 'fc'],
+                                                         attribute_id_family_name INTEGER DEFAULT 3,
+                                                         family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 total_identities  BIGINT,
@@ -605,7 +741,9 @@ BEGIN
                        FROM GET_WRONG_COUNTRY_LABELS(attribute_id_birthcountry_code,
                                                      attribute_id_birthcountry,
                                                      attribute_id_birthdate,
-                                                     protected_certifiers))
+                                                     protected_certifiers,
+                                                     attribute_id_family_name => attribute_id_family_name,
+                                                     family_name_certifiers => family_name_certifiers))
         SELECT COUNT(*),
                COUNT(*) FILTER (WHERE w.resolution_status = 'RESOLVABLE'),
                COUNT(*) FILTER (WHERE w.resolution_status = 'RESOLVABLE' AND w.label_row_exists),
@@ -634,7 +772,9 @@ CREATE
                                                    attribute_id_birthcountry INTEGER default 7,
                                                    attribute_id_birthdate INTEGER default 5,
                                                    sample_size INTEGER DEFAULT 5,
-                                                   protected_certifiers VARCHAR[] DEFAULT ARRAY ['fccertifier', 'fc'])
+                                                   protected_certifiers VARCHAR[] DEFAULT ARRAY ['fccertifier', 'fc'],
+                                                   attribute_id_family_name INTEGER DEFAULT 3,
+                                                   family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 country_code      VARCHAR,
@@ -659,7 +799,9 @@ BEGIN
         FROM GET_WRONG_COUNTRY_LABELS(attribute_id_birthcountry_code,
                                       attribute_id_birthcountry,
                                       attribute_id_birthdate,
-                                      protected_certifiers) w
+                                      protected_certifiers,
+                                      attribute_id_family_name => attribute_id_family_name,
+                                      family_name_certifiers => family_name_certifiers) w
         GROUP BY w.country_code, w.current_label
         ORDER BY COUNT(*) DESC;
 END
@@ -688,7 +830,9 @@ CREATE
                                                       history_author_name VARCHAR DEFAULT 'script_fix_country_labels',
                                                       history_client_code VARCHAR DEFAULT 'direct_in_DB',
                                                       touch_identity BOOLEAN DEFAULT FALSE,
-                                                      protected_certifiers VARCHAR[] DEFAULT ARRAY ['fccertifier', 'fc'])
+                                                      protected_certifiers VARCHAR[] DEFAULT ARRAY ['fccertifier', 'fc'],
+                                                      attribute_id_family_name INTEGER DEFAULT 3,
+                                                      family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
 AS
 $$
 DECLARE
@@ -725,7 +869,9 @@ BEGIN
     FROM GET_WRONG_COUNTRY_LABELS(attribute_id_birthcountry_code,
                                   attribute_id_birthcountry,
                                   attribute_id_birthdate,
-                                  protected_certifiers) w
+                                  protected_certifiers,
+                                  attribute_id_family_name => attribute_id_family_name,
+                                  family_name_certifiers => family_name_certifiers) w
     WHERE w.resolution_status = 'RESOLVABLE';
     ALTER TABLE tmp_fix_country_labels ADD PRIMARY KEY (id_identity);
 

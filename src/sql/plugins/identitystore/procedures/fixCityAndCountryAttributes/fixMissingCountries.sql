@@ -43,13 +43,63 @@
 ----------------------------------------------------------
 -- 1. Identités avec un code commune mais sans code pays
 ----------------------------------------------------------
+----------------------------------------------------------
+-- Filtre par certification du nom de famille (family_name), commun à tous les scripts :
+--   attribute_id_family_name : id de l'attribut family_name (3 par défaut)
+--   family_name_certifiers   : certifier_code acceptés pour le nom de famille de l'identité
+--                              (défaut ARRAY['DEC']) ; 'unknown' = nom non certifié ou absent ;
+--                              NULL = pas de filtre (toutes les identités).
+--   ex : CALL UPDATE_CITY_CODE_BY_LIBELLE(family_name_certifiers => ARRAY['DEC', 'unknown']);
+--
+-- Les signatures ayant changé, les anciennes versions des routines de ce fichier sont supprimées
+-- d'abord (sinon CREATE OR REPLACE créerait une surcharge et les appels sans argument
+-- deviendraient ambigus).
+----------------------------------------------------------
+DO
+$$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN SELECT p.oid::REGPROCEDURE AS signature, p.prokind
+             FROM pg_proc p
+             WHERE p.pronamespace = CURRENT_SCHEMA()::REGNAMESPACE
+               AND p.proname IN ('count_missing_countries', 'fix_missing_countries', 'get_missing_countries')
+        LOOP
+            EXECUTE FORMAT('DROP %s %s', CASE r.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, r.signature);
+        END LOOP;
+END
+$$;
+
+----------------------------------------------------------
+-- Code du certificateur d'un attribut d'une identité, 'unknown' si l'attribut
+-- est absent ou non certifié.
+----------------------------------------------------------
+CREATE
+    OR REPLACE FUNCTION ATTRIBUTE_CERTIFIER(p_id_identity INTEGER, p_id_attribute INTEGER)
+    RETURNS VARCHAR
+AS
+$$
+SELECT COALESCE((SELECT cert.certifier_code
+                 FROM identitystore_identity_attribute attr
+                          JOIN identitystore_identity_attribute_certificate cert
+                               ON cert.id_attribute_certificate = attr.id_certification
+                 WHERE attr.id_identity = p_id_identity
+                   AND attr.id_attribute = p_id_attribute
+                   AND attr.id_certification <> 0), 'unknown')::VARCHAR
+$$
+    LANGUAGE sql
+    STABLE
+    PARALLEL SAFE;
+
 DROP FUNCTION IF EXISTS GET_MISSING_COUNTRIES(INTEGER, INTEGER, INTEGER, VARCHAR, VARCHAR);
 CREATE
     OR REPLACE FUNCTION GET_MISSING_COUNTRIES(attribute_id_birthplace_code INTEGER default 56,
                                               attribute_id_birthcountry INTEGER default 7,
                                               attribute_id_birthcountry_code INTEGER default 57,
                                               france_country_code VARCHAR DEFAULT '99100',
-                                              france_country_label VARCHAR DEFAULT 'FRANCE')
+                                              france_country_label VARCHAR DEFAULT 'FRANCE',
+                                              attribute_id_family_name INTEGER DEFAULT 3,
+                                              family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 id_identity             INTEGER,
@@ -93,6 +143,8 @@ BEGIN
                               -- (écrit sans COALESCE pour que le planificateur estime bien le volume)
                               AND (idt.is_deleted = 0 OR idt.is_deleted IS NULL)
                               AND (idt.is_merged = 0 OR idt.is_merged IS NULL)
+                              -- filtre sur la certification du nom de famille
+                              AND (family_name_certifiers IS NULL OR ATTRIBUTE_CERTIFIER(idt.id_identity, attribute_id_family_name) = ANY (family_name_certifiers))
                               AND COALESCE(TRIM(attrcountrycode.attribute_value), '') = '')
         SELECT c.id_identity,
                c.customer_id::VARCHAR,
@@ -128,7 +180,9 @@ CREATE
                                                 attribute_id_birthcountry_code INTEGER default 57,
                                                 france_country_code VARCHAR DEFAULT '99100',
                                                 france_country_label VARCHAR DEFAULT 'FRANCE',
-                                                sample_size INTEGER DEFAULT 20)
+                                                sample_size INTEGER DEFAULT 20,
+                                                attribute_id_family_name INTEGER DEFAULT 3,
+                                                family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
     RETURNS TABLE
             (
                 status              VARCHAR,
@@ -148,7 +202,9 @@ BEGIN
                                    attribute_id_birthcountry,
                                    attribute_id_birthcountry_code,
                                    france_country_code,
-                                   france_country_label) m
+                                   france_country_label,
+                                   attribute_id_family_name => attribute_id_family_name,
+                                   family_name_certifiers => family_name_certifiers) m
         GROUP BY m.status
         ORDER BY m.status;
 END
@@ -169,7 +225,9 @@ CREATE
                                                history_client_code VARCHAR DEFAULT 'direct_in_DB',
                                                touch_identity BOOLEAN DEFAULT FALSE,
                                                france_country_code VARCHAR DEFAULT '99100',
-                                               france_country_label VARCHAR DEFAULT 'FRANCE')
+                                               france_country_label VARCHAR DEFAULT 'FRANCE',
+                                               attribute_id_family_name INTEGER DEFAULT 3,
+                                               family_name_certifiers VARCHAR[] DEFAULT ARRAY ['DEC'])
 AS
 $$
 DECLARE
@@ -218,7 +276,9 @@ BEGIN
                                attribute_id_birthcountry,
                                attribute_id_birthcountry_code,
                                france_country_code,
-                               france_country_label) m
+                               france_country_label,
+                               attribute_id_family_name => attribute_id_family_name,
+                               family_name_certifiers => family_name_certifiers) m
     WHERE m.status = 'TO_FIX';
     ALTER TABLE tmp_fix_missing_countries ADD PRIMARY KEY (id_identity);
 

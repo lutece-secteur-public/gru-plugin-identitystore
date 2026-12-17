@@ -64,6 +64,16 @@ public final class IdentityAttributeDAO implements IIdentityAttributeDAO
     private static final String SQL_QUERY_INSERT = "INSERT INTO identitystore_identity_attribute ( id_identity, id_attribute, attribute_value, id_certification, id_file, lastupdate_client ) VALUES ( ?, ?, ?, ?, ?, ? ) ";
     private static final String SQL_QUERY_DELETE = "DELETE FROM identitystore_identity_attribute WHERE id_identity = ? AND id_attribute = ?";
     private static final String SQL_QUERY_DELETE_ALL_ATTR = "DELETE FROM identitystore_identity_attribute WHERE id_identity = ?";
+    // Certificate of the attribute, unless another attribute still references it
+    private static final String SQL_QUERY_DELETE_CERTIFICATE = "DELETE FROM identitystore_identity_attribute_certificate c "
+            + " WHERE c.id_attribute_certificate = ( SELECT a.id_certification FROM identitystore_identity_attribute a WHERE a.id_identity = ? AND a.id_attribute = ? ) "
+            + "   AND NOT EXISTS ( SELECT 1 FROM identitystore_identity_attribute o WHERE o.id_certification = c.id_attribute_certificate "
+            + "                     AND NOT ( o.id_identity = ? AND o.id_attribute = ? ) )";
+    // Certificates of all the attributes of an identity, unless another identity still references them
+    private static final String SQL_QUERY_DELETE_ALL_CERTIFICATES = "DELETE FROM identitystore_identity_attribute_certificate c "
+            + " WHERE c.id_attribute_certificate IN ( SELECT a.id_certification FROM identitystore_identity_attribute a WHERE a.id_identity = ? ) "
+            + "   AND NOT EXISTS ( SELECT 1 FROM identitystore_identity_attribute o WHERE o.id_certification = c.id_attribute_certificate "
+            + "                     AND o.id_identity <> ? )";
     private static final String SQL_QUERY_UPDATE = "UPDATE identitystore_identity_attribute SET id_identity = ?, id_attribute = ?, attribute_value = ?, id_certification = ?, id_file = ?, lastupdate_date = CURRENT_TIMESTAMP, lastupdate_client = ? WHERE id_identity = ? AND id_attribute = ? ";
     private static final String SQL_COMMON_SELECT = "SELECT a.id_attribute as id_attribute, a.id_identity as id_identity, a.attribute_value as attribute_value, a.id_certification as id_certification, a.lastupdate_date as lastupdate_date, a.lastupdate_client as lastupdate_client,"
             + " c.certifier_code as certifier_code, c.certificate_date as certificate_date, c.expiration_date as expiration_date, "
@@ -113,6 +123,16 @@ public final class IdentityAttributeDAO implements IIdentityAttributeDAO
     public void delete( int nIdentityId, int nAttributeId, Plugin plugin )
     {
         // FIXME Delete also the attribute history
+
+        // The certificate must be deleted first : it is found through the attribute
+        try ( final DAOUtil daoUtil = new DAOUtil( SQL_QUERY_DELETE_CERTIFICATE, plugin ) )
+        {
+            daoUtil.setInt( 1, nIdentityId );
+            daoUtil.setInt( 2, nAttributeId );
+            daoUtil.setInt( 3, nIdentityId );
+            daoUtil.setInt( 4, nAttributeId );
+            daoUtil.executeUpdate( );
+        }
 
         try ( final DAOUtil daoUtil = new DAOUtil( SQL_QUERY_DELETE, plugin ) )
         {
@@ -214,6 +234,14 @@ public final class IdentityAttributeDAO implements IIdentityAttributeDAO
         try ( final DAOUtil daoUtil = new DAOUtil( SQL_QUERY_DELETE_ALL_HISTORY, plugin ) )
         {
             daoUtil.setInt( 1, nIdentityId );
+            daoUtil.executeUpdate( );
+        }
+
+        // The certificates must be deleted first : they are found through the attributes
+        try ( final DAOUtil daoUtil = new DAOUtil( SQL_QUERY_DELETE_ALL_CERTIFICATES, plugin ) )
+        {
+            daoUtil.setInt( 1, nIdentityId );
+            daoUtil.setInt( 2, nIdentityId );
             daoUtil.executeUpdate( );
         }
 
