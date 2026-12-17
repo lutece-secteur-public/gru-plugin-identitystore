@@ -68,6 +68,8 @@ import java.util.List;
  * <li>Delete the IdentityAttributeHistory objects</li>
  * <li>Delete the {@link SuspiciousIdentity} objects</li>
  * <li>Delete the {@link ExcludedIdentities} objects</li>
+ * <li>Delete the notifications stored in the notification store</li>
+ * <li>Delete the devices (push notification tokens) stored by the deviceregistration plugin, whatever the application which registered them</li>
  * </ul>
  * The identity's history is kept.
  */
